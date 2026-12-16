@@ -25,6 +25,7 @@
 #include <AssertMacros.h>
 #include <IOKit/IORegistryEntry.h>
 #include <IOKit/IOLib.h>
+#include <os/overflow.h>
 #include "IOHIDElementPrivate.h"
 #include "IOHIDEventQueue.h"
 #include "IOHIDReportElementQueue.h"
@@ -79,7 +80,7 @@ OSMetaClassDefineReservedUsed(IOHIDElement,  5);
 OSMetaClassDefineReservedUsed(IOHIDElement,  6);
 OSMetaClassDefineReservedUsed(IOHIDElement,  7);
 OSMetaClassDefineReservedUsed(IOHIDElement,  8);
-OSMetaClassDefineReservedUnused(IOHIDElement,  9);
+OSMetaClassDefineReservedUsed(IOHIDElement,  9);
 OSMetaClassDefineReservedUnused(IOHIDElement, 10);
 OSMetaClassDefineReservedUnused(IOHIDElement, 11);
 OSMetaClassDefineReservedUnused(IOHIDElement, 12);
@@ -129,7 +130,7 @@ bool IOHIDElementPrivate::init( IOHIDElementContainer * owner, IOHIDElementType 
     _oldArraySelectors = 0;
     _usagePage = 0;
     _usageMin = _usageMax = 0;
-    _isInterruptReportHandler = 0;
+    _usage = 0;
     
     return true;
 }
@@ -161,7 +162,6 @@ IOHIDElementPrivate::buttonElement( IOHIDElementContainer *     owner,
     element->_reportStartBit = button->startBit;
     element->_reportID       = button->reportID;
     element->_usagePage      = button->usagePage;
-    element->_rangeIndex     = 0;    
     element->_logicalMin     = element->_physicalMin = 0;
     element->_logicalMax     = element->_physicalMax = 1;
 
@@ -175,6 +175,8 @@ IOHIDElementPrivate::buttonElement( IOHIDElementContainer *     owner,
         element->_usageMin = button->u.notRange.usage;
         element->_usageMax = button->u.notRange.usage;
     }
+
+    element->_usage = element->_usageMin;
 
     if (IsArrayElement(element))
     {
@@ -263,7 +265,6 @@ IOHIDElementPrivate::valueElement( IOHIDElementContainer *     owner,
     element->_physicalMax    = value->physicalMax;
     element->_units          = value->units;
     element->_unitExponent   = value->unitExponent;
-    element->_rangeIndex     = 0;
     element->_rawReportCount = element->_reportCount;
 
     if ( value->isRange )
@@ -271,13 +272,18 @@ IOHIDElementPrivate::valueElement( IOHIDElementContainer *     owner,
         element->_usageMin = value->u.range.usageMin;
         element->_usageMax = value->u.range.usageMax;
 
-        element->_reportCount = 1;
+        // reportCount = 0 is valid, in the future we should also consider reportCount > 1
+        if ( element->_reportCount != 0 ) {
+            element->_reportCount = 1;
+        }
     }
     else
     {
         element->_usageMin = value->u.notRange.usage;
         element->_usageMax = value->u.notRange.usage;
     }
+
+    element->_usage = element->_usageMin;
     
     element->_currentReportSizeBits = element->_reportBits *  element->_reportCount;
     
@@ -293,7 +299,7 @@ IOHIDElementPrivate::valueElement( IOHIDElementContainer *     owner,
        (parent->getUsage() == kHIDUsage_AppleVendor_Message ||
         parent->getUsage() == kHIDUsage_AppleVendor_Payload))
     {
-        element->_variableSize |= kIOHIDElementVariableSizeElement;
+        element->_flags |= kIOHIDElementVariableSizeElement;
     }
     // Register with owner and parent, then spawn sub-elements.
 
@@ -334,11 +340,14 @@ IOHIDElementPrivate::collectionElement( IOHIDElementContainer *owner,
     // Set HID properties.
 
     element->_usagePage     = collection->collectionUsagePage;
+    element->_usage         = collection->collectionUsage;
     element->_usageMin      = collection->collectionUsage;
     element->_usageMax      = collection->collectionUsage;
     element->_collectionType = (IOHIDElementCollectionType)collection->data;
-    
-    element->_shouldTickleActivity = (element->_usagePage == kHIDPage_GenericDesktop);
+
+    if (element->_usagePage == kHIDPage_GenericDesktop) {
+        element->_flags |= kIOHIDElementTickleActivity;
+    }
 
     // Register with owner and parent.
 
@@ -390,8 +399,8 @@ IOHIDElementPrivate * IOHIDElementPrivate::reportHandlerElement(
         return 0;
     }
     
-    element->_isInterruptReportHandler	= true;
     element->_flags 			= kHIDDataVariable | kHIDDataRelative;
+    element->_flags            |= kIOHIDElementInterruptReportHandler;
     element->_reportCount		= 1;
     element->_reportID			= reportID;
     element->_reportBits 		= element->_reportSize	= reportBits;
@@ -427,12 +436,11 @@ IOHIDElementPrivate * IOHIDElementPrivate::newSubElement( UInt16 rangeIndex ) co
 
     // Set HID properties.
 
-    element->_flags          		= _flags;
+    element->_flags          		= _flags & kIOHIDFlagBitMask;
     element->_reportID       		= _reportID;
     element->_usagePage      		= _usagePage;
     element->_usageMin       		= _usageMin;
     element->_usageMax       		= _usageMax;
-    element->_rangeIndex     		= rangeIndex;
     element->_arrayReportHandler	= _arrayReportHandler;
 
     element->_reportBits     		= _reportBits;
@@ -445,6 +453,12 @@ IOHIDElementPrivate * IOHIDElementPrivate::newSubElement( UInt16 rangeIndex ) co
     element->_unitExponent   		= _unitExponent;
     element->_rawReportCount        = _reportCount;
     element->_currentReportSizeBits = element->_reportBits * element->_reportCount;
+
+    if (element->_usageMax == element->_usageMin) {
+        element->_usage = element->_usageMin;
+    } else {
+        element->_usage = element->_usageMin + rangeIndex;
+    }
 	
     // RY: Special handling for array elements.
     // FYI, if this an array and button element, then we
@@ -533,8 +547,7 @@ void IOHIDElementPrivate::free()
     
     if (_oldArraySelectors)
     {
-        IOFree (_oldArraySelectors, sizeof(UInt32) * _reportCount);
-        _oldArraySelectors = 0;
+        IODeleteData(_oldArraySelectors, UInt32, _reportCount);
     }
 
     if (_colArrayReportHandlers)
@@ -627,8 +640,9 @@ bool IOHIDElementPrivate::addChildElement( IOHIDElementPrivate * child, bool arr
     child->_parent = this;
     
     // RY: only override the child if you are not the root element
-    if ( _cookie != 0 )
-        child->_shouldTickleActivity = _shouldTickleActivity;
+    if ( _cookie != 0 && (_flags & kIOHIDElementTickleActivity) ) {
+        child->_flags |= kIOHIDElementTickleActivity;
+    }
 
     return true;
 }
@@ -652,12 +666,12 @@ IOHIDElementPrivate * IOHIDElementPrivate::arrayHandlerElement(
     element->_arrayReportHandler = element;
     
     element->_parent         = parent;
-    element->_flags          = child->_flags;
+    element->_flags          = child->_flags & kIOHIDFlagBitMask;
     element->_reportID       = child->_reportID;
     element->_usagePage      = child->_usagePage;
-    element->_usageMin       = 0xffffffff;
-    element->_usageMax       = 0xffffffff;        
-    
+    element->_usageMin       = 0xffff;
+    element->_usageMax       = 0xffff;        
+    element->_usage          = 0xffffffff;
     element->_reportBits     = child->_reportBits;
     element->_reportCount    = child->_reportCount;
     element->_reportStartBit = child->_reportStartBit;
@@ -677,12 +691,10 @@ IOHIDElementPrivate * IOHIDElementPrivate::arrayHandlerElement(
     // RY: Allocate a buffer that will contain the old Array selector.
     // This needed to compare the old report to the new report to
     // deterine which array items need to be turned on/off.
-    element->_oldArraySelectors = (UInt32 *)IOMalloc(sizeof(UInt32) * element->_reportCount);
+    element->_oldArraySelectors = (UInt32 *)IONewZeroData(UInt32, element->_reportCount);
     
     if (element->_oldArraySelectors == NULL)
         goto ARRAY_HANDLER_ELEMENT_RELEASE;
-
-    bzero ( element->_oldArraySelectors, sizeof(UInt32) * element->_reportCount);
     
     if (element->_reportCount > 1)
     {
@@ -709,17 +721,13 @@ ARRAY_HANDLER_ELEMENT_RELEASE:
 }
 
 OSDictionary* IOHIDElementPrivate::createProperties() const
-{
-    UInt32          usage;
-    
+{    
     OSDictionary *properties = OSDictionary::withCapacity(9);
 
     if (!properties) {
         goto done;
     }
     properties->setCapacityIncrement(15);
-
-    usage = (_usageMax != _usageMin) ? _usageMin + _rangeIndex  : _usageMin;
     
 #define SET_NUMBER(Y, Z) \
     do { \
@@ -731,10 +739,10 @@ OSDictionary* IOHIDElementPrivate::createProperties() const
     
     SET_NUMBER(kIOHIDElementCookieKey, (UInt32) _cookie);
     SET_NUMBER(kIOHIDElementTypeKey, _type);
-    SET_NUMBER(kIOHIDElementUsageKey, usage);
+    SET_NUMBER(kIOHIDElementUsageKey, _usage);
     SET_NUMBER(kIOHIDElementUsagePageKey, _usagePage);
     SET_NUMBER(kIOHIDElementReportIDKey, _reportID);
-    SET_NUMBER(kIOHIDElementVariableSizeKey, _variableSize);
+    SET_NUMBER(kIOHIDElementVariableSizeKey, getVariableSizeInfo());
     
     if ( _type == kIOHIDElementTypeCollection ) {
         SET_NUMBER(kIOHIDElementCollectionTypeKey, _collectionType);
@@ -745,7 +753,7 @@ OSDictionary* IOHIDElementPrivate::createProperties() const
     SET_NUMBER(kIOHIDElementReportSizeKey, _reportBits);
     SET_NUMBER(kIOHIDElementReportCountKey, _reportCount);
     
-    if ( _isInterruptReportHandler ) {
+    if ( _flags & kIOHIDElementInterruptReportHandler ) {
         goto done;
     }
     
@@ -756,22 +764,6 @@ OSDictionary* IOHIDElementPrivate::createProperties() const
     SET_NUMBER(kIOHIDElementScaledMinKey, _physicalMin);
     SET_NUMBER(kIOHIDElementUnitKey, _units);
     SET_NUMBER(kIOHIDElementUnitExponentKey, _unitExponent);
-
-#if 0
-    
-    SET_NUMBER(kIOHIDElementCalibrationMinKey, _calibration.min);
-    SET_NUMBER(kIOHIDElementCalibrationMaxKey, _calibration.max);
-    SET_NUMBER(kIOHIDElementCalibrationSaturationMinKey, _calibration.satMin);
-    SET_NUMBER(kIOHIDElementCalibrationSaturationMaxKey, _calibration.satMax);
-    SET_NUMBER(kIOHIDElementCalibrationDeadZoneMinKey, _calibration.dzMin);
-    SET_NUMBER(kIOHIDElementCalibrationDeadZoneMaxKey, _calibration.dzMax);
-    SET_NUMBER(kIOHIDElementCalibrationGranularityKey, _calibration.gran);
-    
-#endif
-  
-    if ( IsDuplicateElement(this) && !IsDuplicateReportHandler(this)) {
-        SET_NUMBER(kIOHIDElementDuplicateIndexKey, _rangeIndex);
-    }
 
     properties->setObject( kIOHIDElementHasNullStateKey, OSBoolean::withBoolean( _flags & kHIDDataNullState ));
     properties->setObject( kIOHIDElementHasPreferredStateKey, OSBoolean::withBoolean( !(_flags & kHIDDataNoPreferred) ));
@@ -812,34 +804,38 @@ bool IOHIDElementPrivate::serialize( OSSerialize * s ) const
 
 bool IOHIDElementPrivate::fillElementStruct( IOHIDElementStruct * element )
 {	 
-    if ( (_usageMin != _usageMax) && (_rangeIndex >= 1) )
+    if ( (_usageMin != _usageMax) && (_usage != _usageMin) )
         return false;
         
     if ( IsDuplicateElement(this) )
     {
-        if ( !IsDuplicateReportHandler(this) )
+        if (!IsDuplicateReportHandler(this)) {
             return false;
+        }
         
         IOHIDElementPrivate * dupElement;
-        if (element && _duplicateElements && ( dupElement = (IOHIDElementPrivate *)_duplicateElements->getObject(0)))
+        if (_duplicateElements && ( dupElement = (IOHIDElementPrivate *)_duplicateElements->getObject(0)))
         {
             element->duplicateValueSize = dupElement->getElementValueSize();
             element->duplicateIndex = 0xffffffff;
         }
     }
-    
-    if ( !element )
-        return true;
 
     element->cookieMin      = (UInt32)_cookie;
     element->cookieMax      = element->cookieMin + getRangeCount() - getStartingRangeIndex();
     element->parentCookie   = _parent ? (UInt32)_parent->_cookie : 0;
     element->type           = _type;
     element->collectionType = _collectionType;
-    element->flags          = _flags;
+    element->flags          = _flags & kIOHIDFlagBitMask;
     element->usagePage      = _usagePage;
-    element->usageMin       = _usageMin;
-    element->usageMax       = _usageMax;
+    if (_usageMin == _usageMax) {
+        // Want to preserve the oversized array handler of 0xFFFFFFFF, which is only in the usage value
+        element->usageMin = _usage;
+        element->usageMax = _usage;
+    } else {
+        element->usageMin       = _usageMin;
+        element->usageMax       = _usageMax;
+    }
     element->min            = _logicalMin;
     element->max            = _logicalMax;
     element->scaledMin      = _physicalMin;
@@ -860,68 +856,26 @@ bool IOHIDElementPrivate::fillElementStruct( IOHIDElementStruct * element )
 //---------------------------------------------------------------------------
 // 
 
-static inline bool CompareProperty( OSDictionary * properties, OSDictionary * matching, const char * key)
-{
-    // We return success if we match the key in the dictionary with the key in
-    // the property table, or if the prop isn't present
-    //
-    OSObject 	* value;
-    
-    value = matching->getObject( key );
-
-    return ( value ) ? value->isEqualTo( properties->getObject( key )) : true;
-}
-
-//---------------------------------------------------------------------------
-// 
-
 bool IOHIDElementPrivate::matchProperties(OSDictionary * matching)
 {
-    bool            ret         = true;
-    
-    // Compare properties.
-    do {
-        if ( !matching )
-            break;
-        OSDictionary *properties = createProperties();
-        
-        if ( !( properties ) )
-        {
+    bool                ret        = true;
+    OSDictionary      * properties = NULL;
+    OSObject          * value      = NULL;
+    static const char * keys[]     = {kIOHIDElementCookieKey, kIOHIDElementTypeKey, kIOHIDElementCollectionTypeKey, kIOHIDElementUsageKey, kIOHIDElementUsagePageKey, kIOHIDElementMinKey, kIOHIDElementMaxKey, kIOHIDElementScaledMaxKey, kIOHIDElementSizeKey, kIOHIDElementReportSizeKey, kIOHIDElementReportCountKey, kIOHIDElementIsArrayKey, kIOHIDElementIsRelativeKey, kIOHIDElementIsWrappingKey, kIOHIDElementIsNonLinearKey, kIOHIDElementHasPreferredStateKey, kIOHIDElementHasNullStateKey, kIOHIDElementVendorSpecificKey, kIOHIDElementUnitKey, kIOHIDElementUnitExponentKey, kIOHIDElementNameKey, kIOHIDElementValueLocationKey, kIOHIDElementDuplicateIndexKey, kIOHIDElementParentCollectionKey};
+
+    __Require(matching, exit);
+    __Require_Action((properties = createProperties()), exit, ret = false);
+
+    for (const char * key : keys) {
+        value = matching->getObject(key);
+        if (value && !value->isEqualTo(properties->getObject(key))) {
             ret = false;
             break;
-        }           
-        
-        if (   !CompareProperty(properties, matching, kIOHIDElementCookieKey)
-            || !CompareProperty(properties, matching, kIOHIDElementTypeKey)
-            || !CompareProperty(properties, matching, kIOHIDElementCollectionTypeKey)
-            || !CompareProperty(properties, matching, kIOHIDElementUsageKey)
-            || !CompareProperty(properties, matching, kIOHIDElementUsagePageKey)
-            || !CompareProperty(properties, matching, kIOHIDElementMinKey)
-            || !CompareProperty(properties, matching, kIOHIDElementMaxKey)
-            || !CompareProperty(properties, matching, kIOHIDElementScaledMaxKey)
-            || !CompareProperty(properties, matching, kIOHIDElementSizeKey)
-            || !CompareProperty(properties, matching, kIOHIDElementReportSizeKey)
-            || !CompareProperty(properties, matching, kIOHIDElementReportCountKey)
-            || !CompareProperty(properties, matching, kIOHIDElementIsArrayKey)
-            || !CompareProperty(properties, matching, kIOHIDElementIsRelativeKey)
-            || !CompareProperty(properties, matching, kIOHIDElementIsWrappingKey)
-            || !CompareProperty(properties, matching, kIOHIDElementIsNonLinearKey)
-            || !CompareProperty(properties, matching, kIOHIDElementHasPreferredStateKey)
-            || !CompareProperty(properties, matching, kIOHIDElementHasNullStateKey)
-            || !CompareProperty(properties, matching, kIOHIDElementVendorSpecificKey)
-            || !CompareProperty(properties, matching, kIOHIDElementUnitKey)
-            || !CompareProperty(properties, matching, kIOHIDElementUnitExponentKey)
-            || !CompareProperty(properties, matching, kIOHIDElementNameKey)
-            || !CompareProperty(properties, matching, kIOHIDElementValueLocationKey)
-            || !CompareProperty(properties, matching, kIOHIDElementDuplicateIndexKey)
-            || !CompareProperty(properties, matching, kIOHIDElementParentCollectionKey))
-        {
-            ret = false;
         }
-        properties->release();
-        
-    } while ( false );
-    
+    }
+
+exit:
+    OSSafeReleaseNULL(properties);
     return ret;
 }
 
@@ -972,6 +926,19 @@ static void readReportBits( const UInt8 * src,
     UInt8  bitsProcessed;
 	UInt32 totalBitsProcessed = 0;
 
+    UpdateByteOffsetAndShift( srcStartBit, srcOffset, srcShift );
+
+    if (srcStartBit % 8 == 0 && bitsToCopy % 8 == 0 && !shouldSignExtend) {
+        bool changed = memcmp((dst + dstOffset), (src + srcOffset), bitsToCopy / 8) != 0;
+        if (changed) {
+            memcpy((dst + dstOffset), (src + srcOffset), bitsToCopy / 8);
+        }
+        if (valueChanged) {
+            *valueChanged = changed;
+        }
+        return;
+    }
+
     while ( bitsToCopy )
     {
         UInt32 tmp;
@@ -1015,7 +982,9 @@ static void readReportBits( const UInt8 * src,
 			if ( dst[lastDstOffset] != word )
             {
                 dst[lastDstOffset] = word;
-				if (valueChanged) *valueChanged = true;
+				if (valueChanged) {
+                    *valueChanged = true;
+                }
             }
             word = 0;
             lastDstOffset = dstOffset;
@@ -1036,9 +1005,21 @@ static void writeReportBits( const UInt32 * src,
     UInt8  bitsProcessed;
     UInt32 tmp;
 
+    UpdateByteOffsetAndShift( dstStartBit, dstOffset, dstShift );
+
+    if (dstStartBit % 8 == 0 && bitsToCopy % 8 == 0) {
+        memcpy((dst + dstOffset), (src + srcOffset), bitsToCopy / 8);
+        return;
+    }
+
     while ( bitsToCopy )
     {
         UpdateByteOffsetAndShift( dstStartBit, dstOffset, dstShift );
+
+        if (dstStartBit % 8 == 0 && bitsToCopy % 8 == 0) {
+            memcpy((dst + dstOffset), (src + srcOffset), bitsToCopy / 8);
+            break;
+        }
 
         bitsProcessed = min( bitsToCopy,
                              min( 8 - dstShift, 32 - srcShift ) );
@@ -1061,7 +1042,7 @@ bool IOHIDElementPrivate::enqueueValue(IOHIDElementValue *value)
     IOHIDEventQueue *queue = NULL;
     IOHIDReportElementQueue *reportQueue = NULL;
 
-    require(_queueArray, exit);
+    __Require(_queueArray, exit);
 
     for (UInt32 i = 0; i < _queueArray->getCount(); i++) {
         queue = OSDynamicCast(IOHIDEventQueue, _queueArray->getObject(i));
@@ -1094,7 +1075,8 @@ bool IOHIDElementPrivate::processReport(
                                     UInt32                      reportBits,
                                     const AbsoluteTime *        timestamp,
                                     IOHIDElementPrivate **      next,
-                                    IOOptionBits                options)
+                                    IOOptionBits                options,
+                                    IOReturn *                  error)
 {
     IOHIDEventQueue *   queue;
     bool				changed = false;
@@ -1121,13 +1103,18 @@ bool IOHIDElementPrivate::processReport(
 
         // Verify incoming report size.
  
-        if (!_variableSize && _reportSize && (reportBits < _reportSize))
+        if (!getVariableSizeInfo() && _reportSize && (reportBits < _reportSize))
         {
             *next = 0;
+            //set error to true for ioreporter
+            if(error)
+            {
+                *error = kIOReturnError;
+            }
             return false;
         }
         
-        if (_isInterruptReportHandler && (options & kIOHIDReportOptionNotInterrupt))
+        if ((_flags & kIOHIDElementInterruptReportHandler) && (options & kIOHIDReportOptionNotInterrupt))
         {
             return false;
         }
@@ -1144,8 +1131,8 @@ bool IOHIDElementPrivate::processReport(
         // Ignore report that does not match our report ID.
         if ( _reportID != reportID )
             break;
-      
-        if (_variableSize & kIOHIDElementVariableSizeElement) {
+
+        if (_flags & kIOHIDElementVariableSizeElement) {
             if (_reportStartBit >= reportBits) {
                 break;
             }
@@ -1180,7 +1167,7 @@ bool IOHIDElementPrivate::processReport(
             HIDLogError("Overflow calculating readsize");
             break;
         }
-        if (_variableSize & kIOHIDElementVariableSizeElement) {
+        if (_flags & kIOHIDElementVariableSizeElement) {
           uint32_t remainingBitSize = reportBits - _reportStartBit;
           readSize = (remainingBitSize < readSize) ? remainingBitSize : readSize;
         }
@@ -1198,7 +1185,7 @@ bool IOHIDElementPrivate::processReport(
         // changed.  This will insure that an initial value of 0 will have the correct
         // timestamp
         do {
-            bool shouldProcess = (changed || _isInterruptReportHandler || (_flags & kHIDDataRelativeBit));
+            bool shouldProcess = (changed || (_flags  & kIOHIDElementInterruptReportHandler) || (_flags & kHIDDataRelativeBit));
             
             if ( shouldProcess ) {
                 // Let's not update the timestamp in the case where the element is relative, and there is no change
@@ -1219,9 +1206,10 @@ bool IOHIDElementPrivate::processReport(
             if ( !_queueArray )
                 break;
                 
-            for ( UInt32 i = 0; (queue = (IOHIDEventQueue *) _queueArray->getObject(i)); i++ )
+            for ( UInt32 i = 0; _queueArray && (queue = (IOHIDEventQueue *) _queueArray->getObject(i)); i++ )
             {
-                
+                // Enqueue may block for some clients, retain the queue here to prevent it from disappearing before we finish the enqueue.
+                queue->retain();
                 //Pass actual element size. (different fotr variable lenght reports)
                 _elementValue->totalSize = (_currentReportSizeBits + 7) / 8 + ELEMENT_VALUE_HEADER_SIZE(_elementValue);
                 //enqueueSize dword aligned
@@ -1238,6 +1226,7 @@ bool IOHIDElementPrivate::processReport(
                         IOHID_DEBUG(kIOHIDDebugCode_HIDDeviceEnqueueFail, mach_continuous_time(), 0, 0, 0);
                     }
                 }
+                queue->release();
             }
         } while ( 0 );
 
@@ -1299,6 +1288,17 @@ bool IOHIDElementPrivate::createReport( UInt8           reportID,
         
         //------------------------------------------------
         
+        UInt32 endBit = 0;
+        if (os_mul_and_add_overflow(_reportBits, _reportCount, _reportStartBit, &endBit)) {
+            HIDLogError("Overflow when calculating endBit");
+            break;
+        }
+        
+        // Need to check so we do not write out of bounds
+        if ((*reportLength * 8) < endBit) {
+            HIDLogError("Not enough space in buffer to write report %d < %d", *reportLength, (_reportBits * _reportCount) + _reportStartBit);
+            break;
+        }
 
         // Set next pointer to the next report handler in the chain.
         // If this is an array or duplicate, set the next to the 
@@ -1370,7 +1370,6 @@ bool IOHIDElementPrivate::setMemoryForElementValue(
                                     void *                  location)
 {
     _elementValue = (IOHIDElementValue *) address;
-    _elementValueLocation = location;
 
     // Clear memory block, and set the invariants.
 
@@ -1636,6 +1635,13 @@ void IOHIDElementPrivate::setArrayElementValue(UInt32 index, UInt32 value)
     if (!element) 
         return;
 
+    // Avoid setting the same element value twice in the same report.
+    // Prevents accidentally overwriting the previous value if 2 array
+    // indicies were reporting the same element, and are now both zero.
+    if (CMP_ABSOLUTETIME(&element->_elementValue->timestamp, &_elementValue->timestamp) == 0) {
+        return;
+    }
+
     // Bump the generation count.  An odd value tells us
     // that the information is incomplete and should not
     // be trusted.  An even value tells us that the value
@@ -1767,7 +1773,7 @@ UInt32 IOHIDElementPrivate::getUsagePage()
 
 UInt32 IOHIDElementPrivate::getUsage()
 {
-	return (_usageMax != _usageMin) ? _usageMin + _rangeIndex  : _usageMin;
+	return _usage;
 }
 
 UInt32 IOHIDElementPrivate::getReportID()
@@ -1780,7 +1786,7 @@ UInt32 IOHIDElementPrivate::getReportCount()
 {   return _reportCount;   }
 
 UInt32 IOHIDElementPrivate::getFlags()
-{   return _flags;  }
+{   return _flags & kIOHIDFlagBitMask;  }
 
 UInt32 IOHIDElementPrivate::getLogicalMin()
 {   return _logicalMin;   }
@@ -1997,7 +2003,7 @@ OSCollection * IOHIDElementPrivate::copyCollection(OSDictionary * cycleDict)
     
     if (allocDict) {
         cycleDict = OSDictionary::withCapacity(16);
-        require(cycleDict, done);
+        __Require(cycleDict, done);
     }
     
     // Check for a cycle
@@ -2006,7 +2012,7 @@ OSCollection * IOHIDElementPrivate::copyCollection(OSDictionary * cycleDict)
         goto done;
     
     properties = createProperties();
-    require(properties, done);
+    __Require(properties, done);
     if (_childArray) {
         if (_childArray->getCount() < 0x1000) {
             OSCollection *childCopy = _childArray->copyCollection(cycleDict);
@@ -2066,13 +2072,21 @@ bool IOHIDElementPrivate::conformsTo(UInt32 usagePage, UInt32 usage)
 
 void IOHIDElementPrivate::setCalibration(UInt32 min, UInt32 max, UInt32 saturationMin, UInt32 saturationMax, UInt32 deadZoneMin, UInt32 deadZoneMax, IOFixed granularity)
 {
-    _calibration.satMin = saturationMin;
-    _calibration.satMax = saturationMax;
-    _calibration.dzMin  = deadZoneMin;
-    _calibration.dzMax  = deadZoneMax;
-    _calibration.min    = min;
-    _calibration.max    = max;
-    _calibration.gran   = granularity;
+    if (!_calibration) {
+        _calibration = IOMallocType(IOHIDElementPrivateCalibrationData);
+        if (!_calibration) {
+            HIDLogError("Unable to allocate calibration data");
+            return;
+        }
+    }
+
+    _calibration->satMin = saturationMin;
+    _calibration->satMax = saturationMax;
+    _calibration->dzMin  = deadZoneMin;
+    _calibration->dzMax  = deadZoneMax;
+    _calibration->min    = min;
+    _calibration->max    = max;
+    _calibration->gran   = granularity;
 }
 
 UInt32 IOHIDElementPrivate::getScaledValue(IOHIDValueScaleType type)
@@ -2088,33 +2102,33 @@ UInt32 IOHIDElementPrivate::getScaledValue(IOHIDValueScaleType type)
 
     if ( type == kIOHIDValueScaleTypeCalibrated ){
         
-        if ( _calibration.min != _calibration.max ) {
-            scaledMin = _calibration.min;
-            scaledMax = _calibration.max;
+        if ( _calibration && _calibration->min != _calibration->max ) {
+            scaledMin = _calibration->min;
+            scaledMax = _calibration->max;
         } else {
             scaledMin = -1;
             scaledMax = 1;
         }
         
         // check saturation first
-        if ( _calibration.satMin != _calibration.satMax ) {
-            if ( logicalValue <= _calibration.satMin )
+        if ( _calibration &&  _calibration->satMin != _calibration->satMax ) {
+            if ( logicalValue <= _calibration->satMin )
                 return (UInt32)scaledMin;
-            if ( logicalValue >= _calibration.satMax )
+            if ( logicalValue >= _calibration->satMax )
                 return (UInt32)scaledMax;
             
-            logicalMin      = _calibration.satMin;
-            logicalMax      = _calibration.satMax;
+            logicalMin      = _calibration->satMin;
+            logicalMax      = _calibration->satMax;
         }
         
         // now check the dead zone
-        if (_calibration.dzMin != _calibration.dzMax) {
+        if (_calibration && _calibration->dzMin != _calibration->dzMax) {
             SInt64 scaledMid = scaledMin + ((scaledMax - scaledMin) / 2);
-            if (logicalValue < _calibration.dzMin) {
-                logicalMax = _calibration.dzMin;
+            if (logicalValue < _calibration->dzMin) {
+                logicalMax = _calibration->dzMin;
                 scaledMax = scaledMid;
-            } else if ( logicalValue > _calibration.dzMax) {
-                logicalMin = _calibration.dzMax;
+            } else if ( logicalValue > _calibration->dzMax) {
+                logicalMin = _calibration->dzMax;
                 scaledMin = scaledMid;
             } else {
                 return (UInt32)scaledMid;
@@ -2163,33 +2177,33 @@ IOFixed IOHIDElementPrivate::getScaledFixedValue(IOHIDValueScaleType type)
     
     if ( type == kIOHIDValueScaleTypeCalibrated ){
         
-        if ( _calibration.min != _calibration.max ) {
-            physicalMin = _calibration.min;
-            physicalMax = _calibration.max;
+        if ( _calibration && _calibration->min != _calibration->max ) {
+            physicalMin = _calibration->min;
+            physicalMax = _calibration->max;
         } else {
             physicalMin = -1;
             physicalMax =  1;
         }
         
         // check saturation first
-        if ( _calibration.satMin != _calibration.satMax ) {
-            if ( logicalValue <= _calibration.satMin )
+        if ( _calibration && _calibration->satMin != _calibration->satMax ) {
+            if ( logicalValue <= _calibration->satMin )
                 return (IOFixed) (physicalMin << 16);
-            if ( logicalValue >= _calibration.satMax )
+            if ( logicalValue >= _calibration->satMax )
                 return (IOFixed) (physicalMax << 16);
             
-            logicalMin = _calibration.satMin;
-            logicalMax = _calibration.satMax;
+            logicalMin = _calibration->satMin;
+            logicalMax = _calibration->satMax;
         }
         
         // now check the dead zone
-        if (_calibration.dzMin != _calibration.dzMax) {
+        if (_calibration && _calibration->dzMin != _calibration->dzMax) {
             SInt64  physicalMid = physicalMin + ((physicalMax - physicalMin) / 2);
-            if (logicalValue < _calibration.dzMin) {
-                logicalMax = _calibration.dzMin;
+            if (logicalValue < _calibration->dzMin) {
+                logicalMax = _calibration->dzMin;
                 physicalMax = physicalMid;
-            } else if ( logicalValue > _calibration.dzMax) {
-                logicalMin = _calibration.dzMax;
+            } else if ( logicalValue > _calibration->dzMax) {
+                logicalMin = _calibration->dzMax;
                 physicalMin = physicalMid;
             } else {
                 return (IOFixed) (physicalMid << 16);

@@ -38,6 +38,8 @@
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOKitKeysPrivate.h>
 #include <IOKit/IOUserClient.h>
+#include <libkern/c++/OSBoundedArrayRef.h>
+#include <libkern/c++/OSValueObject.h>
 #include "IOHIDLibUserClient.h"
 #include "IOHIDKeys.h"
 #include "IOHIDDevice.h"
@@ -46,6 +48,7 @@
 #include "IOHIDDebug.h"
 #include <IOKit/hidsystem/IOHIDUsageTables.h>
 #include "IOHIDPrivateKeys.h"
+#include <IOKit/hid/IOHIDDeviceKeys.h>
 #include <AssertMacros.h>
 #include "IOHIDDeviceElementContainer.h"
 #include <IOKit/hid/IOHIDDeviceTypes.h>
@@ -59,6 +62,10 @@ __END_DECLS
 #define kIOHIDManagerUserAccessPrivilegedEntitlement        "com.apple.hid.manager.user-access-privileged"
 #define kIOHIDManagerUserAccessCustomQueueSizeEntitlement   "com.apple.hid.manager.user-access-custom-queue-size"
 #define kIOHIDManagerUserAccessProtectedEntitlement         "com.apple.hid.manager.user-access-protected"
+#define kIOHIDManagerUserAccessInterfaceRematchEntitlement  "com.apple.hid.manager.user-access-interface-rematch"
+
+/** Process serving as the event server has access to devices, e.g. to interact from within a HID session or service filter plugin */
+#define kIOHIDEventSystemServerEntitlement                  "com.apple.iohideventsystem.server"
 
 #define HIDLibUserClientLogFault(fmt, ...)   HIDLogFault("%s:0x%llx " fmt "\n", getName(), getRegistryEntryID(), ##__VA_ARGS__)
 #define HIDLibUserClientLogError(fmt, ...)   HIDLogError("%s:0x%llx " fmt "\n", getName(), getRegistryEntryID(), ##__VA_ARGS__)
@@ -67,158 +74,205 @@ __END_DECLS
 #define HIDLibUserClientLogInfo(fmt, ...)    HIDLogInfo("%s:0x%llx " fmt "\n", getName(), getRegistryEntryID(), ##__VA_ARGS__)
 #define HIDLibUserClientLogDebug(fmt, ...)   HIDLogDebug("%s:0x%llx " fmt "\n", getName(), getRegistryEntryID(), ##__VA_ARGS__)
 
-#define super IOUserClient
+#define super IOUserClient2022
+#define HID_MAX_ELEMENT_SIZE 131072 // 128KB
 
 enum {
-    kHIDLibUserClientNotEntitled = 0,
-    kHIDLibUserClientKeyboardAccessEntitlement = 0x01,
+    kHIDLibUserClientNotEntitled                    = 0x00,
+    kHIDLibUserClientKeyboardAccessEntitlement      = 0x01,
     kHIDLibUserClientUserAccessPrivelegeEntitlement = 0x02,
-    kHIDLibUserClientCustomQueueSizeEntitlement = 0x04,
+    kHIDLibUserClientCustomQueueSizeEntitlement     = 0x04,
     kHIDLibUserClientUserAccessProtectedEntitlement = 0x08,
-    kHIDLibUserClientAdministratorPrivilege = 0x10,
+    kHIDLibUserClientAdministratorPrivilege         = 0x10,
+    kHIDLibUserClientInterfaceRematchEntitlement    = 0x20,
 };
 
-struct AsyncParam {
-    OSAsyncReference64        fAsyncRef;
-    UInt32                    fMax;
-    IOMemoryDescriptor        *fMem;
-    IOHIDReportType            reportType;
-    uint32_t                   fAsyncCount;
+struct AsyncCommitParam {
+    OSAsyncReference64         fAsyncRef;
     IOHIDCompletion            fCompletion;
+    IOBufferMemoryDescriptor * elementData;
 };
+
+OSDefineValueObjectForDependentType(AsyncCommitParam)
+
+struct AsyncReportParam {
+    OSAsyncReference64   fAsyncRef;
+    IOMemoryDescriptor * fMem;
+    IOHIDReportType      reportType;
+    IOHIDCompletion      fCompletion;
+};
+
+OSDefineValueObjectForDependentType(AsyncReportParam)
 
 struct AsyncGateParam {
-    OSAsyncReference        asyncRef;
-    IOHIDReportType            reportType;
-    UInt32                    reportID;
-    void *                    reportBuffer;
-    UInt32                    reportBufferSize;
-    UInt32                    completionTimeOutMS;
+    OSAsyncReference asyncRef;
+    IOHIDReportType  reportType;
+    UInt32           reportID;
+    void *           reportBuffer;
+    UInt32           reportBufferSize;
+    UInt32           completionTimeOutMS;
 };
+
+typedef struct _IOHIDElementOOBValue
+{
+    IOHIDElementCookie cookie;
+    uint32_t           flags:8;
+    uint32_t           totalSize:24;
+    uint64_t           timestamp;
+    uint32_t           generation;
+    mach_vm_address_t  address;
+} __attribute__((packed)) IOHIDElementOOBValue;
+
+typedef struct _IOHIDBlockedReport
+{
+    queue_chain_t qc;
+} IOHIDBlockedReport;
 
 OSDefineMetaClassAndStructors(IOHIDOOBReportDescriptor, IOBufferMemoryDescriptor);
 
-IOHIDOOBReportDescriptor *IOHIDOOBReportDescriptor::inTaskWithBytes(
+IOHIDOOBReportDescriptor * IOHIDOOBReportDescriptor::inTaskWithBytes(
     task_t       inTask,
     const void * inBytes,
     vm_size_t    inLength,
     IODirection  inDirection,
     bool         inContiguous)
 {
-    IOHIDOOBReportDescriptor *me = new IOHIDOOBReportDescriptor;
-    IOOptionBits options = 0;
-    if (inTask != kernel_task) {
-        options |= kIOMemoryPageable | kIOMemoryPurgeable;
-    }
-    if (me && !me->initWithPhysicalMask(inTask, inDirection | options
-                                        | (inContiguous ? kIOMemoryPhysicallyContiguous : 0),
-                                        inLength, PAGE_SIZE, 0)) {
-        OSSafeReleaseNULL(me);
-    }
-    if (me) {
-        me->setLength(inLength);
-        IOMemoryMap *map = me->map();
-        bcopy(inBytes, (void*)map->getAddress(), inLength);
+    IOHIDOOBReportDescriptor * me = new IOHIDOOBReportDescriptor;
+    IOOptionBits options = inDirection | (inContiguous ? kIOMemoryPhysicallyContiguous : 0) | (inTask == kernel_task ? kIOMemoryKernelUserShared : kIOMemoryPageable | kIOMemoryPurgeable) | kIOMemoryThreadSafe;
+
+    __Require_Action(me && me->initWithPhysicalMask(inTask, options, inLength, PAGE_SIZE, 0), exit, OSSafeReleaseNULL(me));
+    me->setLength(inLength);
+    me->mapping = NULL;
+
+    if (inBytes) {
+        IOMemoryMap * map = me->map();
+        bcopy(inBytes, (void *)map->getAddress(), inLength);
         OSSafeReleaseNULL(map);
     }
+
+exit:
     return me;
 }
 
-OSDefineMetaClassAndStructors(IOHIDLibUserClient, IOUserClient);
+OSDefineMetaClassAndStructors(IOHIDLibUserClient, IOUserClient2022);
 
 
-const IOExternalMethodDispatch IOHIDLibUserClient::
+const IOExternalMethodDispatch2022 IOHIDLibUserClient::
 sMethods[kIOHIDLibUserClientNumCommands] = {
     { //    kIOHIDLibUserClientDeviceIsValid
     NULL, // Unsupported
     0, 0,
-    2, 0
+    2, 0,
+    false
     },
     { //    kIOHIDLibUserClientOpen
     (IOExternalMethodAction) &IOHIDLibUserClient::_open,
     1, 0,
-    0, 0
+    0, 0,
+    false
     },
     { //    kIOHIDLibUserClientClose
     (IOExternalMethodAction) &IOHIDLibUserClient::_close,
     0, 0,
-    0, 0
+    0, 0,
+    false
     },
     { //    kIOHIDLibUserClientCreateQueue
     (IOExternalMethodAction) &IOHIDLibUserClient::_createQueue,
     2, 0,
-    1, 0
+    1, 0,
+    false
     },
     { //    kIOHIDLibUserClientDisposeQueue
     (IOExternalMethodAction) &IOHIDLibUserClient::_disposeQueue,
     1, 0,
-    0, 0
+    0, 0,
+    true
     },
     { //    kIOHIDLibUserClientAddElementToQueue
     (IOExternalMethodAction) &IOHIDLibUserClient::_addElementToQueue,
     3, 0,
-    1, 0
+    1, 0,
+    true
     },
     { //    kIOHIDLibUserClientRemoveElementFromQueue
     (IOExternalMethodAction) &IOHIDLibUserClient::_removeElementFromQueue,
     2, 0,
-    1, 0
+    1, 0,
+    true
     },
     { //    kIOHIDLibUserClientQueueHasElement
     (IOExternalMethodAction) &IOHIDLibUserClient::_queueHasElement,
     2, 0,
-    1, 0
+    1, 0,
+    false
     },
     { //    kIOHIDLibUserClientStartQueue
     (IOExternalMethodAction) &IOHIDLibUserClient::_startQueue,
     1, 0,
-    0, 0
+    0, 0,
+    true
     },
     { //    kIOHIDLibUserClientStopQueue
     (IOExternalMethodAction) &IOHIDLibUserClient::_stopQueue,
     1, 0,
-    0, 0
+    0, 0,
+    true
     },
     { //    kIOHIDLibUserClientUpdateElementValues
     (IOExternalMethodAction) &IOHIDLibUserClient::_updateElementValues,
-    1, kIOUCVariableStructureSize,
-    0, kIOUCVariableStructureSize
+    3, kIOUCVariableStructureSize,
+    0, kIOUCVariableStructureSize,
+    true
     },
     { //    kIOHIDLibUserClientPostElementValues
     (IOExternalMethodAction) &IOHIDLibUserClient::_postElementValues,
-    0, kIOUCVariableStructureSize,
-    0, 0
+    1, kIOUCVariableStructureSize,
+    0, 0,
+    true
     },
     { //    kIOHIDLibUserClientGetReport
     (IOExternalMethodAction) &IOHIDLibUserClient::_getReport,
     3, 0,
-    0, kIOUCVariableStructureSize
+    0, kIOUCVariableStructureSize,
+    true
     },
     { //    kIOHIDLibUserClientSetReport
     (IOExternalMethodAction) &IOHIDLibUserClient::_setReport,
     3, kIOUCVariableStructureSize,
-    0, 0
+    0, 0,
+    true
     },
     { //    kIOHIDLibUserClientGetElementCount
     (IOExternalMethodAction) &IOHIDLibUserClient::_getElementCount,
     0, 0,
-    2, 0
+    2, 0,
+    false
     },
     { //    kIOHIDLibUserClientGetElements
     (IOExternalMethodAction) &IOHIDLibUserClient::_getElements,
     1, 0,
-    0, kIOUCVariableStructureSize
+    0, kIOUCVariableStructureSize,
+    false
     },
     // ASYNC METHODS
     { //    kIOHIDLibUserClientSetQueueAsyncPort
     (IOExternalMethodAction) &IOHIDLibUserClient::_setQueueAsyncPort,
     1, 0,
-    0, 0
+    0, 0,
+    true
     },
     { //    kIOHIDLibUserClientReleaseReport
     (IOExternalMethodAction) &IOHIDLibUserClient::_releaseReport,
     1, 0,
-    0, 0
+    0, 0,
+    true
+    },
+    { //   kIOHIDLibUserClientResumeReports
+    (IOExternalMethodAction) &IOHIDLibUserClient::_resumeReports,
+    0, 0,
+    0, 0,
+    true
     }
 };
 
@@ -249,7 +303,15 @@ bool IOHIDLibUserClient::initWithTask(task_t owningTask, void * /* security_id *
         entitlement->release();
         clientEntitlements |= kHIDLibUserClientUserAccessProtectedEntitlement;
     }
-    
+
+    // IOHIDEventServer has protected access.
+    entitlement = copyClientEntitlement(owningTask, kIOHIDEventSystemServerEntitlement);
+    if (entitlement) {
+        _protectedAccessClient |= (entitlement == kOSBooleanTrue);
+        entitlement->release();
+        clientEntitlements |= kHIDLibUserClientUserAccessProtectedEntitlement;
+    }
+
     
     entitlement = copyClientEntitlement(owningTask, kIOHIDManagerUserAccessPrivilegedEntitlement);
     
@@ -281,13 +343,20 @@ bool IOHIDLibUserClient::initWithTask(task_t owningTask, void * /* security_id *
     }
 
     fClientOpened = false;
+    fClientSeized  = false;
     
-    queue_head_init(fOOBReports);
+    queue_head_init(fReportList);
+    queue_head_init(fBlockedReports);
 
     fReportLimit = kIOHIDDefaultMaxReportSize;
 
     fQueueMap = OSArray::withCapacity(4);
     if (!fQueueMap) {
+        return false;
+    }
+
+    _queueLock = IOLockAlloc();
+    if (!_queueLock) {
         return false;
     }
     
@@ -297,6 +366,14 @@ bool IOHIDLibUserClient::initWithTask(task_t owningTask, void * /* security_id *
         _customQueueSizeEntitlement = (entitlement == kOSBooleanTrue);
         entitlement->release();
         clientEntitlements |= kHIDLibUserClientCustomQueueSizeEntitlement;
+    }
+
+    entitlement = copyClientEntitlement(fClient, kIOHIDManagerUserAccessInterfaceRematchEntitlement);
+
+    if (entitlement) {
+        _interfaceRematchEntitlement = (entitlement == kOSBooleanTrue);
+        entitlement->release();
+        clientEntitlements |= kHIDLibUserClientInterfaceRematchEntitlement;
     }
     
     HIDLibUserClientLogInfo("[%s] Entitlements %x privilegedClient : %s", name, clientEntitlements , _privilegedClient ? "Yes" : "No");
@@ -311,12 +388,10 @@ bool IOHIDLibUserClient::initWithTask(task_t owningTask, void * /* security_id *
 
 IOReturn IOHIDLibUserClient::clientClose(void)
 {
-    
     terminate();
     
     return kIOReturnSuccess;
 }
-
 
 bool IOHIDLibUserClient::start(IOService *provider)
 {
@@ -327,71 +402,119 @@ bool IOHIDLibUserClient::start(IOService *provider)
     OSObject        *obj2;
     OSNumber        *primaryUsagePage;
     OSSerializer    *debugStateSerializer;
+    OSObject        *entitlements;
+    OSArray         *entitlementsArr;
+    OSString        *entitlementStr;
+    OSObject        *hasEntitlement;
 
     HIDLibUserClientLogInfo("start");
 
-    if (provider->getProperty(kIOHIDProtectedAccessKey) == kOSBooleanTrue &&
-        _protectedAccessClient == false) {
+    if (provider->getProperty(kIOHIDProtectedAccessKey) == kOSBooleanTrue && _protectedAccessClient == false) {
         HIDLibUserClientLogError("Missing entitlement to access protected service");
         return false;
     }
-  
-    require(super::start(provider), error);
+    
+    entitlements = provider->getProperty(kIOHIDDeviceAccessEntitlementKey);
+        
+    if((entitlementsArr = OSDynamicCast(OSArray, entitlements)) != NULL) {
+        bool found = false;
+        
+        for(int i = 0; i < entitlementsArr->getCount(); ++i) {
+            OSString *entitlement = OSDynamicCast(OSString, entitlementsArr->getObject(i));
+            
+            if(entitlement) {
+                bool result = false;
+                hasEntitlement = copyClientEntitlement(fClient, entitlement->getCStringNoCopy());
+                
+                if (hasEntitlement){
+                    result = (hasEntitlement == kOSBooleanTrue);
+                    hasEntitlement->release();
+                }
+                if (result) {
+                    found = true;
+                    break;
+                } else {
+                    HIDLibUserClientLogInfo("Client does not have entitlement: %s", entitlement->getCStringNoCopy());
+                }
+            }
+            
+        }
+        
+        if(!found) {
+            HIDLibUserClientLogError("Insufficient permissions to access device for PID: %d", fPid);
+            return false;
+        }
+        
+    } else if ((entitlementStr = OSDynamicCast(OSString, entitlements)) != NULL) {
+        bool result = false;
+        hasEntitlement = copyClientEntitlement(fClient, entitlementStr->getCStringNoCopy());
+        
+        if (hasEntitlement){
+            result = (hasEntitlement == kOSBooleanTrue);
+            hasEntitlement->release();
+        }
+        if (!hasEntitlement || !result) {
+            HIDLibUserClientLogError("Insufficient permissions to access device for PID: %d, missing entitlement: %s", fPid, entitlementStr->getCStringNoCopy());
+            return false;
+        }
+    }
+    
+
+    __Require(super::start(provider), error);
 
     fNub = OSDynamicCast(IOHIDDevice, provider);
-    require(fNub, error);
-    
+    __Require(fNub, error);
+
     fNub->retain();
 
     fWL = getWorkLoop();
-    require(fWL, error);
+    __Require(fWL, error);
 
     fWL->retain();
+
+    setProperty(kIOUserClientMessageAppSuspendedKey,                      kOSBooleanTrue);
+    setProperty(kIOUserClientDefaultLockingKey,                           kOSBooleanTrue);
+    setProperty(kIOUserClientDefaultLockingSetPropertiesKey,              kOSBooleanTrue);
+    setProperty(kIOUserClientDefaultLockingSingleThreadExternalMethodKey, kOSBooleanFalse);
+    setProperty(kIOUserClientEntitlementsKey,                             kOSBooleanFalse);
 
     obj = fNub->copyProperty(kIOHIDPrimaryUsageKey);
     primaryUsage = OSDynamicCast(OSNumber, obj);
     obj2 = fNub->copyProperty(kIOHIDPrimaryUsagePageKey);
     primaryUsagePage = OSDynamicCast(OSNumber, obj2);
 
-    if ((primaryUsagePage && (primaryUsagePage->unsigned32BitValue() == kHIDPage_GenericDesktop)) &&
-        (primaryUsage && ((primaryUsage->unsigned32BitValue() == kHIDUsage_GD_Keyboard) || (primaryUsage->unsigned32BitValue() == kHIDUsage_GD_Keypad))))
-    {
+    if ((primaryUsagePage && (primaryUsagePage->unsigned32BitValue() == kHIDPage_GenericDesktop)) && (primaryUsage && ((primaryUsage->unsigned32BitValue() == kHIDUsage_GD_Keyboard) || (primaryUsage->unsigned32BitValue() == kHIDUsage_GD_Keypad)))) {
         fNubIsKeyboard = true;
     }
-    
+
     OSSafeReleaseNULL(obj);
     OSSafeReleaseNULL(obj2);
-            
+
     cmdGate = IOCommandGate::commandGate(this);
-    require(cmdGate, error);
-    
+    __Require(cmdGate, error);
+
     fWL->addEventSource(cmdGate);
-    
+
     fGate = cmdGate;
 
-    fResourceES = IOInterruptEventSource::interruptEventSource
-        (this, OSMemberFunctionCast(IOInterruptEventSource::Action, this, &IOHIDLibUserClient::resourceNotificationGated));
-    require(fResourceES, error);
+    fResourceES = IOInterruptEventSource::interruptEventSource(this, OSMemberFunctionCast(IOInterruptEventSource::Action, this, &IOHIDLibUserClient::resourceNotificationGated));
+    __Require(fResourceES, error);
 
     fWL->addEventSource(fResourceES);
 
     // Get notified everytime Root properties change
     matching = serviceMatching("IOResources");
-    fResourceNotification = addMatchingNotification(
-        gIOPublishNotification,
-        matching,
-        OSMemberFunctionCast(IOServiceMatchingNotificationHandler, this, &IOHIDLibUserClient::resourceNotification),
-        this);
+    fResourceNotification = addMatchingNotification(gIOPublishNotification, matching, OSMemberFunctionCast(IOServiceMatchingNotificationHandler, this, &IOHIDLibUserClient::resourceNotification), this);
     OSSafeReleaseNULL(matching);
 
-    require(fResourceNotification, error);
-    
+    __Require(fResourceNotification, error);
+
     debugStateSerializer = OSSerializer::forTarget(this, OSMemberFunctionCast(OSSerializerCallback, this, &IOHIDLibUserClient::serializeDebugState));
     if (debugStateSerializer) {
         setProperty("DebugState", debugStateSerializer);
         OSSafeReleaseNULL(debugStateSerializer);
     }
-    
+
     return true;
 
 error:
@@ -413,7 +536,6 @@ void IOHIDLibUserClient::stop(IOService *provider)
         fGate->commandSleep(&_pending);
     
     }
-    
   
     close();
     
@@ -516,64 +638,44 @@ void IOHIDLibUserClient::resourceNotificationGated()
 
         ret = clientHasPrivilege(fClient, kIOClientPrivilegeConsoleUser);
     } while (false);
-  
-    setValid(kIOReturnSuccess == ret);
+
+    if (fClientOpened && !fClientSeized) {
+        setValid(kIOReturnSuccess == ret);
+    }
 }
 
 typedef struct HIDCommandGateArgs {
-    uint32_t                    selector;
-    IOExternalMethodArguments * arguments;
-    IOExternalMethodDispatch *    dispatch;
-    OSObject *                    target;
-    void *                        reference;
+    uint32_t                          selector;
+    IOExternalMethodArgumentsOpaque * arguments;
 }HIDCommandGateArgs;
 
-IOReturn IOHIDLibUserClient::externalMethod(
-                                uint32_t                    selector,
-                                IOExternalMethodArguments * arguments,
-                                IOExternalMethodDispatch *    dispatch,
-                                OSObject *                    target,
-                                void *                        reference)
+IOReturn IOHIDLibUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumentsOpaque * arguments)
 {
-    IOReturn status = kIOReturnOffline;
-    
+    IOReturn           status = kIOReturnOffline;
+    HIDCommandGateArgs args;
+
     if (fGate) {
-        HIDCommandGateArgs args;
-        
-        args.selector    = selector;
-        args.arguments    = arguments;
-        args.dispatch    = dispatch;
-        args.target        = target;
-        args.reference    = reference;
-        
-        if (!isInactive()) {
-            status = fGate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &IOHIDLibUserClient::externalMethodGated), (void *)&args);
-        }
+        args.selector  = selector;
+        args.arguments = arguments;
+
+        status = fGate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &IOHIDLibUserClient::externalMethodGated), (void *)&args);
     }
+
     return status;
 }
 
 IOReturn IOHIDLibUserClient::externalMethodGated(void * args)
 {
-    HIDCommandGateArgs *        cArgs        = (HIDCommandGateArgs *)args;
-    uint32_t                    selector    = cArgs->selector;
-    IOExternalMethodArguments * arguments    = cArgs->arguments;
-    IOExternalMethodDispatch *    dispatch    = cArgs->dispatch;
-    OSObject *                    target        = cArgs->target;
-    void *                        reference    = cArgs->reference;
+    IOReturn                          status    = kIOReturnOffline;
+    HIDCommandGateArgs              * cArgs     = (HIDCommandGateArgs *)args;
+    uint32_t                          selector  = cArgs->selector;
+    IOExternalMethodArgumentsOpaque * arguments = cArgs->arguments;
 
-    if (isInactive())
-        return kIOReturnOffline;
-    
-    if (selector < (uint32_t) kIOHIDLibUserClientNumCommands)
-    {
-        dispatch = (IOExternalMethodDispatch *) &sMethods[selector];
-        
-        if (!target)
-            target = this;
+    if (!isInactive()) {
+        status = dispatchExternalMethod(selector, arguments, sMethods, sizeof(sMethods) / sizeof(sMethods[0]), this, NULL);
     }
-    
-    return super::externalMethod(selector, arguments, dispatch, target, reference);
+
+    return status;
 }
 
 IOReturn IOHIDLibUserClient::_setQueueAsyncPort(IOHIDLibUserClient * target, void * reference __unused, IOExternalMethodArguments * arguments)
@@ -598,45 +700,34 @@ IOReturn IOHIDLibUserClient::_open(IOHIDLibUserClient * target, void * reference
 
 IOReturn IOHIDLibUserClient::open(IOOptionBits options)
 {
-    IOReturn ret = kIOReturnNotPrivileged;
+    IOReturn ret = kIOReturnSuccess;
 
     HIDLibUserClientLogInfo("open");
-    
-    do {
-        if (_privilegedClient) {
-            ret = kIOReturnSuccess;
-            break;
-        } else {
-            HIDLibUserClientLogInfo("open client not privileged");
-        }
-        
-        // RY: If this is a keyboard and the client is attempting to seize,
-        // the client needs to be admin
-        if ( !fNubIsKeyboard || ((options & kIOHIDOptionsTypeSeizeDevice) == 0) ) {
-            ret = clientHasPrivilege(fClient, kIOClientPrivilegeLocalUser);
-            if (ret == kIOReturnSuccess) {
-              break;
-            }
-        }
-    } while (false);
 
-    if (ret != kIOReturnSuccess)
-        return ret;
+    __Require_Action_Quiet(fNub, exit, ret = kIOReturnOffline);
 
-    if (!fNub)
-        return kIOReturnOffline;
-    if (!fNub->open(this, options))
-        return kIOReturnExclusiveAccess;
-    
+    if (!_privilegedClient) {
+        HIDLibUserClientLogInfo("open client not privileged");
+
+        // If this is a keyboard and the client is attempting to seize, the client needs to be admin
+        __Require_Action(!fNubIsKeyboard || ((options & kIOHIDOptionsTypeSeizeDevice) == 0), exit, ret = kIOReturnNotPrivileged);
+        __Require_noErr((ret = clientHasPrivilege(fClient, kIOClientPrivilegeLocalUser)), exit);
+    }
+
+    if (!fNub->open(this, options)) {
+        // If open failed, but we made it into the client set, the device is seized.
+        __Require_Action(fNub->isOpen(this), exit, ret = kIOReturnError);
+        ret = kIOReturnExclusiveAccess;
+    }
+
+    fClientSeized = ret == kIOReturnExclusiveAccess;
     fClientOpened = true;
     fCachedOptionBits = options;
-
     fCachedConsoleUsersSeed = 0;
     resourceNotificationGated();
-
-    return kIOReturnSuccess;
+exit:
+    return ret;
 }
-
 
 IOReturn IOHIDLibUserClient::_close(IOHIDLibUserClient * target, void * reference __unused, IOExternalMethodArguments * arguments __unused)
 {
@@ -645,22 +736,29 @@ IOReturn IOHIDLibUserClient::_close(IOHIDLibUserClient * target, void * referenc
 
 IOReturn IOHIDLibUserClient::close()
 {
-    HIDLibUserClientLogInfo("close");
+    IOHIDBlockedReport * report = NULL;
 
-    if (!fClientOpened) {
-        return kIOReturnSuccess;
-    }
+    HIDLibUserClientLogInfo("close (set reports:%d(err:%d), get reports:%d(err:%d))", fSetReportCnt, fSetReportErrCnt, fGetReportCnt, fGetReportErrCnt);
 
-    if (fNub) {
-        fNub->close(this, fCachedOptionBits);
-    }
+    __Require_Quiet(fNub && fClientOpened, exit);
 
+    fNub->close(this, fCachedOptionBits);
     setValid(false);
-   
-    fCachedOptionBits = 0;
 
-    fClientOpened = false;
+    fCachedOptionBits = 0;
+    fClientOpened     = false;
+    fClientSeized     = false;
+
+    if (!queue_empty(&fBlockedReports)) {
+        IOReturn ret = THREAD_AWAKENED;
+        report = (IOHIDBlockedReport*)queue_first(&fBlockedReports);
+        HIDLibUserClientLog("Waking blocked reports due to close");
+        fGate->commandWakeup(report);
+        ret = fGate->commandSleep(&fBlockedReports);
+        HIDLibUserClientLogInfo("Blocked reports sleep completed(%#x)", ret);
+    }
  
+exit:
     return kIOReturnSuccess;
 }
 
@@ -679,16 +777,21 @@ void IOHIDLibUserClient::free()
     OSSafeReleaseNULL(fResourceES);
     OSSafeReleaseNULL(fGate);
     OSSafeReleaseNULL(fWL);
-    while (!queue_empty(&fOOBReports)) {
+
+    if (_queueLock) {
+        IOLockFree(_queueLock);
+        _queueLock = NULL;
+    }
+
+    while (!queue_empty(&fReportList)) {
         IOHIDOOBReportDescriptor *md = NULL;
-        queue_remove_first(&fOOBReports, md, IOHIDOOBReportDescriptor *, qc);
+        queue_remove_first(&fReportList, md, IOHIDOOBReportDescriptor *, qc);
         OSSafeReleaseNULL(md);
         HIDLibUserClientLog("Dropping report that was not released by IOKit client");
     }
 
     if ( fValidMessage ) {
-        IOFree(fValidMessage, sizeof (struct _notifyMsg));
-        fValidMessage = NULL;
+        IOFreeType(fValidMessage, struct _notifyMsg);
     }
 
     if (fWakePort != MACH_PORT_NULL) {
@@ -725,6 +828,32 @@ IOReturn IOHIDLibUserClient::message(UInt32 type, IOService * provider, void * a
                          provider,
                          argument);
     }
+
+    if (type == kIOMessageTaskAppSuspendedChange && (fCachedOptionBits & kIOHIDOptionsPrivateTypeNoDroppedReports)) {
+        __block bool isSuspended = task_is_app_suspended (fClient);
+        
+        HIDLibUserClientLog("suspended:%d", isSuspended);
+        
+        fGate->runActionBlock(^IOReturn (){
+            if (!fClientOpened) {
+                return kIOReturnSuccess;
+            }
+            if (isSuspended) {
+                fClientSuspended = true;
+                // Clear any waiting reports.
+                if (!queue_empty(&fBlockedReports)) {
+                    IOHIDBlockedReport *report = NULL;
+                    queue_remove_first(&fBlockedReports, report, IOHIDBlockedReport *, qc);
+                    fGate->commandWakeup(report);
+                    HIDLibUserClientLog("Woke blocked report thread due to suspended client");
+                }
+            } else {
+                fClientSuspended = false;
+            }
+            return kIOReturnSuccess;
+        });
+    }
+
     return super::message(type, provider, argument);
 }
 
@@ -735,6 +864,7 @@ IOReturn IOHIDLibUserClient::messageGated(UInt32 type, IOService * provider __un
         case kIOMessageServiceIsRequestingClose:
             if ((options & kIOHIDOptionsTypeSeizeDevice) && (options != fCachedOptionBits)) {
                  HIDLibUserClientLogInfo("Message : Close Device");
+                 fClientSeized = true;
                  setValid(false);
             }
             break;
@@ -742,11 +872,10 @@ IOReturn IOHIDLibUserClient::messageGated(UInt32 type, IOService * provider __un
         case kIOMessageServiceWasClosed:
             if ((options & kIOHIDOptionsTypeSeizeDevice) && (options != fCachedOptionBits)) {
                 HIDLibUserClientLogInfo("Message : Seize Device");
-                // instead of calling set valid, let's make sure we still have
-                // permission through the resource notification
+                // Make sure we still have permission through the resource notification
+                fClientSeized = false;
                 fCachedConsoleUsersSeed = 0;
                 resourceNotificationGated();
-                
             }
             break;
     };
@@ -756,7 +885,46 @@ IOReturn IOHIDLibUserClient::messageGated(UInt32 type, IOService * provider __un
 
 IOReturn IOHIDLibUserClient::setProperties(OSObject *properties)
 {
-    return fNub ? fNub->setProperties(properties) : kIOReturnOffline;
+    IOReturn ret = kIOReturnUnsupported;
+    OSDictionary * props = OSDynamicCast(OSDictionary, properties);
+    OSNumber     * num;
+
+    __Require_Action_Quiet(fNub, exit, ret = kIOReturnOffline);
+
+    if (props && props->getObject(kIOHIDDeviceGameControllerSupportKey)) {
+        if (_interfaceRematchEntitlement) {
+            ret = fNub->setProperty(kIOHIDDeviceGameControllerSupportKey, props->getObject(kIOHIDDeviceGameControllerSupportKey)) ? kIOReturnSuccess : kIOReturnError;
+        }
+        props->removeObject(kIOHIDDeviceGameControllerSupportKey);
+        __Require_Quiet(props->getCount(), exit);
+    }
+
+    if (props && props->getObject(kIOHIDDeviceForceInterfaceRematchKey)) {
+        if (_interfaceRematchEntitlement) {
+            ret = fNub->setProperty(kIOHIDDeviceForceInterfaceRematchKey, props->getObject(kIOHIDDeviceForceInterfaceRematchKey)) ? kIOReturnSuccess : kIOReturnError;
+        }
+        props->removeObject(kIOHIDDeviceForceInterfaceRematchKey);
+        __Require_Quiet(props->getCount(), exit);
+    }
+
+    if (props && props->getObject(kIOHIDTimeSyncEnabledKey)) {
+        ret = fNub->setProperty(kIOHIDTimeSyncEnabledKey,
+            props->getObject(kIOHIDTimeSyncEnabledKey)) ? kIOReturnSuccess : kIOReturnError;
+        props->removeObject(kIOHIDTimeSyncEnabledKey);
+        __Require_Quiet(props->getCount(), exit);
+    }
+
+    ret = fNub->setProperties(properties);
+
+    if (props && (num = OSDynamicCast(OSNumber, props->getObject(kIOHIDMaxReportBufferCountKey)))) {
+        ret = setProperty(kIOHIDMaxReportBufferCountKey, num) ? kIOReturnSuccess : kIOReturnError;
+    }
+    if (props && (num = OSDynamicCast(OSNumber, props->getObject(kIOHIDReportBufferEntrySizeKey)))) {
+        ret = setProperty(kIOHIDReportBufferEntrySizeKey, num) ? kIOReturnSuccess : kIOReturnError;
+    }
+
+exit:
+    return ret;
 }
 
 IOReturn IOHIDLibUserClient::registerNotificationPort(mach_port_t port, UInt32 type, UInt32 refCon)
@@ -802,11 +970,11 @@ IOReturn IOHIDLibUserClient::registerNotificationPortGated(mach_port_t port, UIn
             } };
             
             if ( fValidMessage ) {
-                IOFree(fValidMessage, sizeof (struct _notifyMsg));
+                IOFreeType(fValidMessage, struct _notifyMsg);
                 fValidMessage = NULL;
             }
                 
-            if ( !(fValidMessage = IOMalloc( sizeof(struct _notifyMsg))) ) {
+            if ( !(fValidMessage = IOMallocType(struct _notifyMsg)) ) {
                 kr = kIOReturnNoMemory;
                 break;
             }
@@ -814,7 +982,7 @@ IOReturn IOHIDLibUserClient::registerNotificationPortGated(mach_port_t port, UIn
             fValidPort = port;
             
             if ( !fValidPort ) {
-                IOFree(fValidMessage, sizeof (struct _notifyMsg));
+                IOFreeType(fValidMessage, struct _notifyMsg);
                 fValidMessage = NULL;
                 break;
             }
@@ -837,7 +1005,9 @@ IOReturn IOHIDLibUserClient::registerNotificationPortGated(mach_port_t port, UIn
 
 void IOHIDLibUserClient::setValid(bool state)
 {
-    HIDLibUserClientLogInfo("setValid: from %s to %s", (fValid ? "true" : "false"), (state ? "true" : "false"));
+    if (state != fValid) {
+        HIDLibUserClientLogInfo("setValid: from %s to %s", (fValid ? "true" : "false"), (state ? "true" : "false"));
+    }
     
     if (fValid == state)
         return;
@@ -872,9 +1042,9 @@ bool IOHIDLibUserClient::serializeDebugState(void *ref __unused, OSSerialize *se
     OSDictionary  *debugDict = OSDictionary::withCapacity(1);
     OSNumber *num;
 
-    require(debugDict, exit);
+    __Require(debugDict, exit);
     
-    debugDict->setObject("Privileged", _privilegedClient ? kOSBooleanTrue : kOSBooleanFalse);
+    debugDict->setObject(kIOHIDDevicePrivilegedKey, _privilegedClient ? kOSBooleanTrue : kOSBooleanFalse);
 
     num = OSNumber::withNumber(fReportLimit, 32);
     if (num) {
@@ -882,13 +1052,47 @@ bool IOHIDLibUserClient::serializeDebugState(void *ref __unused, OSSerialize *se
         num->release();
     }
 
+    num = OSNumber::withNumber(fSetReportCnt, 32);
+    if (num) {
+        debugDict->setObject("SetReportCnt", num);
+        num->release();
+    }
+
+    num = OSNumber::withNumber(fSetReportErrCnt, 32);
+    if (num) {
+        debugDict->setObject("SetReportErrCnt", num);
+        num->release();
+    }
+
+    num = OSNumber::withNumber(fGetReportCnt, 32);
+    if (num) {
+        debugDict->setObject("GetReportCnt", num);
+        num->release();
+    }
+
+    num = OSNumber::withNumber(fGetReportErrCnt, 32);
+    if (num) {
+        debugDict->setObject("GetReportErrCnt", num);
+        num->release();
+    }
+
     if (fQueueMap) {
         debugDict->setObject("EventQueueMap", fQueueMap);
     }
 
+    debugDict->setObject("ClientSuspended", fClientSuspended ? kOSBooleanTrue : kOSBooleanFalse);
     debugDict->setObject("ClientOpened", (fClientOpened ? kOSBooleanTrue : kOSBooleanFalse));
+    debugDict->setObject("ClientSeized", (fClientSeized ? kOSBooleanTrue : kOSBooleanFalse));
 
+    num = OSNumber::withNumber(fCachedOptionBits, 32);
+    if (num) {
+        debugDict->setObject("ClientOptions", num);
+        num->release();
+    }
+
+    IOLockLock(_queueLock);
     result = debugDict->serialize(serializer);
+    IOLockUnlock(_queueLock);
     debugDict->release();
     
 exit:
@@ -946,7 +1150,7 @@ IOReturn IOHIDLibUserClient::clientMemoryForTypeGated(UInt32 token,
     
 
     IOHIDEventQueue *queue = getQueueForToken(token);
-    require_action(queue, exit, ret = kIOReturnBadArgument);
+    __Require_Action(queue, exit, ret = kIOReturnBadArgument);
 
     *memory = queue->getMemoryDescriptor();
     
@@ -958,6 +1162,14 @@ exit:
     return ret;
 }
 
+OSArray * IOHIDLibUserClient::getElementsForType(uint32_t elementType)
+{
+    if ( elementType == kHIDElementType ) {
+        return fNub->_reserved->hierarchElements;
+    }
+    return fNub->_reserved->elementContainer->getInputReportElements();
+}
+
 
 IOReturn IOHIDLibUserClient::_getElementCount(IOHIDLibUserClient * target, void * reference __unused, IOExternalMethodArguments * arguments)
 {
@@ -966,26 +1178,45 @@ IOReturn IOHIDLibUserClient::_getElementCount(IOHIDLibUserClient * target, void 
 
 IOReturn IOHIDLibUserClient::getElementCount(uint64_t * pOutElementCount, uint64_t * pOutReportElementCount)
 {
-    uint32_t    outElementCount         = 0;
-    uint32_t    outReportElementCount   = 0;
-    IOReturn    ret                     = kIOReturnError;
-    
+    IOReturn    ret                     = kIOReturnSuccess;
+
     if (!pOutElementCount || !pOutReportElementCount)
         return kIOReturnBadArgument;
-        
-    ret = getElements(kHIDElementType, (void *)NULL, &outElementCount);
-    if (ret != kIOReturnSuccess) {
-        return ret;
-    }
-    ret = getElements(kHIDReportHandlerType, (void*)NULL, &outReportElementCount);
-    if (ret != kIOReturnSuccess) {
-        return ret;
-    }
-    
-    *pOutElementCount        = outElementCount / sizeof(IOHIDElementStruct);
-    *pOutReportElementCount    = outReportElementCount / sizeof(IOHIDElementStruct);
 
-    return kIOReturnSuccess;
+    for (uint32_t elementType = kHIDElementType; elementType <= kHIDReportHandlerType; ++elementType) {
+        uint64_t * outElementCount = NULL;
+        OSArray * elements = NULL;
+        uint32_t validCount = 0;
+
+        elements = getElementsForType(elementType);
+        if (elements == NULL) {
+            return kIOReturnError;
+        }
+
+        outElementCount = elementType == kHIDElementType ? pOutElementCount : pOutReportElementCount;
+
+        for (uint32_t i=0; i < elements->getCount(); ++i)
+        {
+            IOHIDElementPrivate * element = OSDynamicCast(IOHIDElementPrivate, elements->getObject(i));
+
+            if (!element) {
+                continue;
+            }
+
+            if (validCount == UINT32_MAX) {
+                ret = kIOReturnOverrun;
+                break;
+            }
+
+            if (element->isValidUserElement()) {
+                validCount++;
+            }
+        }
+
+        *outElementCount = validCount;
+    }
+
+    return ret;
 }
 
 IOReturn IOHIDLibUserClient::_getElements(IOHIDLibUserClient * target, void * reference __unused, IOExternalMethodArguments * arguments)
@@ -996,69 +1227,74 @@ IOReturn IOHIDLibUserClient::_getElements(IOHIDLibUserClient * target, void * re
         return target->getElements((uint32_t)arguments->scalarInput[0], arguments->structureOutput, &(arguments->structureOutputSize));
 }
 
-IOReturn IOHIDLibUserClient::getElements (uint32_t elementType, void *elementBuffer, uint32_t *elementBufferSize)
+IOReturn IOHIDLibUserClient::getElements(uint32_t elementType, void *elementBuffer, uint32_t *elementBufferSize)
 {
     OSArray *                array;
-    uint32_t                i, bi, count;
+    uint32_t                 i, bufferIndex, count;
     IOHIDElementPrivate *    element;
     IOHIDElementStruct *    elementStruct;
     uint32_t                bufferSize = 0;
-    
-    if (elementBuffer && elementBufferSize && !*elementBufferSize)
-        return kIOReturnBadArgument;
-            
-    if (!fNub || isInactive())
-        return kIOReturnNotAttached;
 
-    if ( elementType == kHIDElementType )
-        array = fNub->_reserved->hierarchElements;
-    else
-        array = fNub->_reserved->elementContainer->getInputReportElements();
+    if (!elementBufferSize || !elementBuffer || !(*elementBufferSize)) {
+        return kIOReturnBadArgument;
+    }
     
-    if ( !array )
+    if (*elementBufferSize % sizeof(IOHIDElementStruct) != 0) {
+        return kIOReturnBadArgument;
+    }
+            
+    if (!fNub || isInactive()) {
+        return kIOReturnNotAttached;
+    }
+
+    array = getElementsForType(elementType);
+    
+    if ( !array ) {
         return kIOReturnError;
+    }
 
     count = array->getCount();
     
-    if (elementBufferSize) {
-        bufferSize = *elementBufferSize;
-    }
+    bufferSize = *elementBufferSize;
 
-    if ( elementBuffer && elementBufferSize)
-        bzero(elementBuffer, bufferSize);
+    if (elementBuffer && bufferSize) {
+        memset(elementBuffer, 0, bufferSize);
+    }
         
-    bi = 0;
+    bufferIndex = 0;
     
     for ( i=0; i<count; i++ )
     {
         element = OSDynamicCast(IOHIDElementPrivate, array->getObject(i));
         
-        if (!element) continue;
+        if (!element) {
+            continue;
+        }
        
-        elementStruct = 0;
+        elementStruct = nullptr;
 
         do 
         {
-            if ( !elementBuffer ) 
+            if (bufferIndex == UINT32_MAX) {
                 break;
+            }
 
-            if ( bi == 0xFFFFFFFF )
+            if ((bufferIndex + 1) > (UINT32_MAX / sizeof(IOHIDElementStruct))) {
                 break;
+            }
 
-            if ( (bi + 1) > (0xFFFFFFFF / sizeof(IOHIDElementStruct)) )
-                break;
-
-            if ( (bi + 1) * sizeof(IOHIDElementStruct) <= bufferSize )
-                elementStruct = &(((IOHIDElementStruct *)elementBuffer)[bi]);
+            if ((bufferIndex + 1) * sizeof(IOHIDElementStruct) <= bufferSize) {
+                elementStruct = &(((IOHIDElementStruct *)elementBuffer)[bufferIndex]);
+            }
         } while(0);
-	
-        if ( element->fillElementStruct(elementStruct) )
-            bi++;
+
+        if (elementStruct && element->fillElementStruct(elementStruct)) {
+            bufferIndex++;
+        }
     }
     
-    if (elementBufferSize)
-        *elementBufferSize = bi * sizeof(IOHIDElementStruct);
-        
+    *elementBufferSize = bufferIndex * sizeof(IOHIDElementStruct);
+
     return kIOReturnSuccess;
 }
 
@@ -1080,12 +1316,10 @@ IOReturn IOHIDLibUserClient::getElements(uint32_t elementType, IOMemoryDescripto
         allocationSize = elementLength = (uint32_t)mem->getLength();
         if ( elementLength )
         {
-            elementData = IOMalloc( elementLength );
+            elementData = IOMallocZeroData( elementLength );
             
             if ( elementData )
             {
-                bzero(elementData, elementLength);
-
                 ret = getElements(elementType, elementData, &elementLength);
                 
                 if ( elementBufferSize )
@@ -1097,7 +1331,7 @@ IOReturn IOHIDLibUserClient::getElements(uint32_t elementType, IOMemoryDescripto
                     ret = kIOReturnBadArgument;
                 }
 
-                IOFree( elementData, allocationSize );
+                IOFreeData( elementData, allocationSize );
             }
             else
                 ret = kIOReturnNoMemory;
@@ -1133,14 +1367,14 @@ IOReturn IOHIDLibUserClient::createQueue(uint32_t flags, uint32_t depth, uint64_
     IOReturn    ret                     = kIOReturnError;
     IOHIDReportElementQueue *eventQueue         = NULL;
     
-    reportBufferCount = OSDynamicCast(OSNumber, fNub->copyProperty(kIOHIDMaxReportBufferCountKey));
-    if (reportBufferCount) {
+    if ((reportBufferCount = OSDynamicCast(OSNumber, copyProperty(kIOHIDMaxReportBufferCountKey))) ||
+        (reportBufferCount = OSDynamicCast(OSNumber, fNub->copyProperty(kIOHIDMaxReportBufferCountKey)))) {
         bufferCount = reportBufferCount->unsigned32BitValue();
         OSSafeReleaseNULL(reportBufferCount);
     }
     
-    reportBufferEntrySize = OSDynamicCast(OSNumber, fNub->copyProperty(kIOHIDReportBufferEntrySizeKey));
-    if (reportBufferEntrySize) {
+    if ((reportBufferEntrySize = OSDynamicCast(OSNumber, copyProperty(kIOHIDReportBufferEntrySizeKey))) ||
+        (reportBufferEntrySize = OSDynamicCast(OSNumber, fNub->copyProperty(kIOHIDReportBufferEntrySizeKey)))) {
         bufferEntrySize = reportBufferEntrySize->unsigned32BitValue();
         OSSafeReleaseNULL(reportBufferEntrySize);
     }
@@ -1177,16 +1411,10 @@ IOReturn IOHIDLibUserClient::createQueue(uint32_t flags, uint32_t depth, uint64_
                     (int) numEntries);
         eventQueue = IOHIDReportElementQueue::withCapacity(HID_QUEUE_CAPACITY_MAX, this);
     } else {
-        entrySize += HID_QUEUE_HEADER_SIZE;
-        if (entrySize >= fReportLimit) {
-            // Reports will be out of band, limit capacity since kernel will be allocation the buffers.
-            eventQueue = IOHIDReportElementQueue::withCapacity(HID_QUEUE_CAPACITY_MIN, this);
-        } else {
-            eventQueue = IOHIDReportElementQueue::withCapacity(queueSize, this);
-        }
+        eventQueue = IOHIDReportElementQueue::withCapacity(queueSize, this);
     }
     
-    require_action(eventQueue, exit, ret = kIOReturnNoMemory);
+    __Require_Action(eventQueue, exit, ret = kIOReturnNoMemory);
     
     eventQueue->setOptions(flags);
     
@@ -1247,7 +1475,7 @@ IOReturn IOHIDLibUserClient::addElementToQueue(IOHIDEventQueue * queue, IOHIDEle
 {
     IOReturn ret = kIOReturnError;
     
-    require_action(fNub && !isInactive(), exit, ret = kIOReturnOffline);
+    __Require_Action(fNub && !isInactive(), exit, ret = kIOReturnOffline);
     
     // add the queue to the element's queues
     ret = fNub->startEventDelivery(queue, elementCookie);
@@ -1269,7 +1497,7 @@ IOReturn IOHIDLibUserClient::removeElementFromQueue (IOHIDEventQueue * queue, IO
 {
     IOReturn ret = kIOReturnError;
     
-    require_action(fNub && !isInactive(), exit, ret = kIOReturnOffline);
+    __Require_Action(fNub && !isInactive(), exit, ret = kIOReturnOffline);
     
     // remove the queue from the element's queues
     ret = fNub->stopEventDelivery(queue, elementCookie);
@@ -1339,573 +1567,548 @@ IOReturn IOHIDLibUserClient::stopQueue (IOHIDEventQueue * queue)
     return kIOReturnBadArgument;
 }
 
-    // update the feature element value
-IOReturn IOHIDLibUserClient::_updateElementValues (IOHIDLibUserClient * target, void * reference __unused, IOExternalMethodArguments * arguments)
+IOReturn IOHIDLibUserClient::_updateElementValues(IOHIDLibUserClient * target, void * reference __unused, IOExternalMethodArguments * arguments)
 {
-    if (arguments->structureOutputDescriptor) {
-        return target->updateElementValues((const IOHIDElementCookie*)arguments->structureInput,
-                                           (uint32_t)arguments->structureInputSize,
-                                           arguments->structureOutputDescriptor,
-                                           arguments->structureOutputDescriptorSize,
-                                           (IOOptionBits)arguments->scalarInput[0]);
-    } else {
-        return target->updateElementValues((const IOHIDElementCookie*)arguments->structureInput,
-                                           (uint32_t)arguments->structureInputSize,
-                                           arguments->structureOutput,
-                                           arguments->structureOutputSize,
-                                           (IOOptionBits)arguments->scalarInput[0]);
+    IOReturn          ret           = kIOReturnNoMemory;
+    uint32_t          timeout       = 0;
+    IOOptionBits      options       = (IOOptionBits)arguments->scalarInput[2];
+    IOHIDCompletion * completion    = NULL;
+    OSValueObject<AsyncCommitParam> * asyncData     = NULL;
+    vm_size_t         inputSize     = (vm_size_t)arguments->scalarInput[1];
+    IOHIDOOBReportDescriptor * buff = NULL;
+    AsyncCommitParam  pb;
+
+    __Require_Quiet(inputSize < HID_MAX_ELEMENT_SIZE, no_mem);
+
+    if (arguments->asyncWakePort) {
+        target->retain();
+
+        __Require_Action((buff = IOHIDOOBReportDescriptor::inTaskWithBytes(kernel_task, NULL, inputSize, kIODirectionOutIn)), exit, ret = kIOReturnNoMemory);
+        bcopy(arguments->asyncReference, pb.fAsyncRef, sizeof(OSAsyncReference64));
+        pb.fCompletion.target = target;
+        pb.fCompletion.action = OSMemberFunctionCast(IOHIDCompletionAction, target, &IOHIDLibUserClient::CommitComplete);
+        pb.elementData        = buff;
+
+        __Require((asyncData = OSValueObject<AsyncCommitParam>::withValue(pb)), exit);
+        ((AsyncCommitParam *)asyncData->getBytesNoCopy())->fCompletion.parameter = asyncData;
+        target->_pending->setObject(asyncData);
+
+        timeout = (uint32_t)arguments->scalarInput[0];
+        completion = &(((AsyncCommitParam *)asyncData->getBytesNoCopy())->fCompletion);
     }
+
+    if (arguments->structureOutputDescriptor) {
+        return target->updateElementValues((const IOHIDElementCookie *)arguments->structureInput, arguments->structureInputSize, arguments->structureOutputDescriptor, arguments->structureOutputDescriptorSize, options, timeout, completion, buff);
+    } else {
+        return target->updateElementValues((const IOHIDElementCookie *)arguments->structureInput, arguments->structureInputSize, arguments->structureOutput, arguments->structureOutputSize, options, timeout, completion, buff);
+    }
+
+exit:
+    if (ret && arguments->asyncWakePort) {
+        target->_pending->removeObject(asyncData);
+        target->release();
+        OSSafeReleaseNULL(buff);
+        OSSafeReleaseNULL(asyncData);
+    }
+
+no_mem:
+    return ret;
 }
 
-IOReturn IOHIDLibUserClient::updateElementValues (const IOHIDElementCookie * lCookies,
-                                                  uint32_t cookieSize,
-                                                  IOMemoryDescriptor *outputElementsDesc,
-                                                  uint32_t outputElementsDescSize,
-                                                  IOOptionBits options)
+IOReturn IOHIDLibUserClient::updateElementValues(const IOHIDElementCookie * lCookies, uint32_t cookieSize, IOMemoryDescriptor * outputElementsDesc, uint32_t outputElementsDescSize, IOOptionBits options, uint32_t timeout, IOHIDCompletion * completion, IOBufferMemoryDescriptor * elementData)
 {
-    IOReturn    ret = kIOReturnError;
-    uint8_t     *elementData;
-    IOMemoryMap *mapping = NULL;
-    uint32_t    elementLength;
+    IOReturn      ret     = kIOReturnBadArgument;
+    IOMemoryMap * mapping = NULL;
+    uint8_t     * addr;
+    uint32_t      elementLength;
 
-    require_action(fClientOpened, exit, ret = kIOReturnNotOpen;  HIDLibUserClientLogError("Client not opened"););
-    require_action(fValid, exit, ret = kIOReturnNotPermitted; HIDLibUserClientLogError("Client not Permitted"););
+    __Require_Action(fClientOpened, exit, ret = kIOReturnNotOpen; HIDLibUserClientLogError("Client not opened"));
+    __Require_Action(!fClientSeized, exit, ret = kIOReturnExclusiveAccess; HIDLibUserClientLogError("Client is seized"));
+    __Require_Action(fValid, exit, ret = kIOReturnNotPermitted; HIDLibUserClientLogError("Client not Permitted"));
+    __Require((elementLength = (uint32_t)outputElementsDesc->getLength()), exit);
+    __Require_Action((mapping = outputElementsDesc->map()), exit, ret = kIOReturnNoMemory);
+    __Require_Action((addr = (uint8_t *)(mapping->getVirtualAddress())), exit, ret = kIOReturnNoMemory);
 
-    elementLength = (uint32_t)outputElementsDesc->getLength();
-    if (elementLength) {
-        mapping = outputElementsDesc->map();
-        require_action(mapping, exit, ret=kIOReturnNoMemory);
-        elementData = reinterpret_cast<uint8_t*>(mapping->getVirtualAddress());
-
-        if (elementData) {
-            ret = updateElementValues(lCookies, cookieSize, elementData, elementLength, options);
-        } else {
-            ret = kIOReturnNoMemory;
-        }
-    } else {
-        ret = kIOReturnBadArgument;
-    }
+    ret = updateElementValues(lCookies, cookieSize, addr, elementLength, options, timeout, completion, elementData);
+    __Require_noErr_Action(ret, exit, HIDLibUserClientLogError("updateElementValues failed: 0x%x", ret));
 
 exit:
     OSSafeReleaseNULL(mapping);
-
-    if (ret != kIOReturnSuccess) {
-        HIDLibUserClientLogError("updateElementValues failed: 0x%x", (unsigned int)ret);
-    }
     return ret;
 }
 
-IOReturn IOHIDLibUserClient::updateElementValues (const IOHIDElementCookie *lCookies,
-                                                  uint32_t cookieSize,
-                                                  void *outputElements,
-                                                  uint32_t outputElementsSize,
-                                                  IOOptionBits options)
+IOReturn IOHIDLibUserClient::updateElementValues(const IOHIDElementCookie * lCookies, uint32_t cookieSize, void * outputElements, uint32_t outputElementsSize, IOOptionBits options, uint32_t timeout, IOHIDCompletion * completion, IOBufferMemoryDescriptor * elementData)
 {
-    IOReturn    ret = kIOReturnError;
-    uint32_t cookieCount = 0;
-    
-    require_action(lCookies, exit, ret =kIOReturnBadArgument);
-    require_action(cookieSize, exit, ret =kIOReturnBadArgument);
-    
-    require_action((cookieSize % sizeof(uint32_t)) == 0, exit, ret =kIOReturnBadArgument);
-    cookieCount = (uint32_t)(cookieSize / sizeof(uint32_t));
-    
-    require_action(fClientOpened, exit, ret = kIOReturnNotOpen);
-    require_action(fValid, exit, ret = kIOReturnNotPermitted);
-    
-    if (fNub && !isInactive()) {
-        OSArray    *elements = fNub->_elementArray;
-        uint32_t   dataOffset = 0;
-        const uint32_t *cookies = (const uint32_t *)lCookies;
+    IOReturn              ret         = kIOReturnSuccess;
+    uint32_t              neededSize;
+    uint32_t              dataOffset  = 0;
+    uint32_t              cookieCount = (uint32_t)(cookieSize / sizeof(uint32_t));
+    const uint32_t      * cookies     = (const uint32_t *)lCookies;
+    OSArray             * elements    = fNub ? fNub->_elementArray : NULL;
+    IOHIDElementPrivate * element;
+    IOHIDElementValue   * elementVal;
+    OSBoundedArrayRef<const uint32_t> cookiesRef;
 
-        if (!(options & kIOHIDElementPreventPoll)) {
-            ret = fNub->updateElementValues((IOHIDElementCookie *)lCookies, cookieCount);
-        } else {
-            ret = kIOReturnSuccess;
-        }
+    __Require_Action(fClientOpened, exit, ret = kIOReturnNotOpen);
+    __Require_Action(!fClientSeized, exit, ret = kIOReturnExclusiveAccess);
+    __Require_Action(fValid, exit, ret = kIOReturnNotPermitted);
+    __Require_Action(fNub && !isInactive(), exit, ret = kIOReturnNotAttached);
+    __Require_Action(lCookies && cookieSize && (cookieSize % sizeof(uint32_t)) == 0, exit, ret = kIOReturnBadArgument);
 
-        // Copy the values back to Userland data structs.
-        for (uint32_t index = 0; index < cookieCount; ++index) {
-            IOHIDElementPrivate *element = (IOHIDElementPrivate *) elements->getObject(cookies[index]);
-            IOHIDElementValue *elementVal = element->_elementValue;
-            // Align to dword, to make unpacking easier
-            uint32_t enqueueSize = elementVal->totalSize;
-            uint32_t neededSize;
-            // Ensure we have space for the IOHIDElementValue.
-            if (os_add_overflow(dataOffset, elementVal->totalSize, &neededSize)) {
-                // space overflow
-                HIDLibUserClientLogError("Overflow calculating the space needed for Element Value.");
-                ret = kIOReturnNoMemory;
-                break;
-            }
-            if (neededSize > outputElementsSize) {
-                HIDLibUserClientLogError("No space for remaining Element Values. Need: %d Available: %d",
-                                         neededSize,
-                                         outputElementsSize);
-                ret = kIOReturnBadArgument;
-                break;
-            }
-
-            memcpy((uint8_t*)outputElements + dataOffset, elementVal, elementVal->totalSize);
-            dataOffset += enqueueSize;
-        }
+    if (!(options & kIOHIDElementPreventPoll)) {
+        ret = fNub->updateElementValues((IOHIDElementCookie *)lCookies, cookieCount, options, timeout, completion, elementData);
+        __Require_noErr_Action(ret, exit, HIDLibUserClientLogError("updateElementValues failed: 0x%x", ret));
+    } else if (completion) {
+        // This option is not compatible with async calls
+        ret = kIOReturnUnsupported;
     }
-    
+
+    __Require_Quiet(!completion, exit);
+    cookiesRef = OSBoundedArrayRef<const uint32_t>(&cookies[0], cookieCount);
+    for (const uint32_t cookie : cookiesRef) {
+        if (!(element = (IOHIDElementPrivate *)elements->getObject(cookie)) || !(elementVal = element->_elementValue)) {
+            HIDLibUserClientLogError("No element found for cookie %d", cookie);
+            continue;
+        }
+
+        __Require_Action(!os_add_overflow(dataOffset, elementVal->totalSize, &neededSize), exit, ret = kIOReturnNoMemory; HIDLibUserClientLogError("Element value overflow"));
+        __Require_Action(neededSize <= outputElementsSize, exit, ret = kIOReturnBadArgument; HIDLibUserClientLogError("No space for element values. Need: %d Available: %d", neededSize, outputElementsSize));
+
+        memcpy((uint8_t *)outputElements + dataOffset, elementVal, elementVal->totalSize);
+        dataOffset += elementVal->totalSize;
+    }
+
 exit:
-    if (ret != kIOReturnSuccess) {
-        HIDLibUserClientLogError("updateElementValues failed: 0x%x", (unsigned int)ret);
-    }
-
     return ret;
 }
 
-    // Set the element values
-IOReturn IOHIDLibUserClient::_postElementValues (IOHIDLibUserClient * target, void * reference __unused, IOExternalMethodArguments * arguments)
+IOReturn IOHIDLibUserClient::_postElementValues(IOHIDLibUserClient * target, void * reference __unused, IOExternalMethodArguments * arguments)
 {
+    IOReturn          ret        = kIOReturnNoMemory;
+    uint32_t          timeout    = 0;
+    IOHIDCompletion * completion = NULL;
+    OSValueObject<AsyncCommitParam> * asyncData  = NULL;
+    AsyncCommitParam  pb;
+
+    if (arguments->asyncWakePort) {
+        target->retain();
+
+        bcopy(arguments->asyncReference, pb.fAsyncRef, sizeof(OSAsyncReference64));
+        pb.fCompletion.target = target;
+        pb.fCompletion.action = OSMemberFunctionCast(IOHIDCompletionAction, target, &IOHIDLibUserClient::CommitComplete);
+        pb.elementData        = NULL;
+
+        __Require((asyncData = OSValueObject<AsyncCommitParam>::withValue(pb)), exit);
+        ((AsyncCommitParam *)asyncData->getBytesNoCopy())->fCompletion.parameter = asyncData;
+        target->_pending->setObject(asyncData);
+
+        timeout = (uint32_t)arguments->scalarInput[0];
+        completion = &(((AsyncCommitParam *)asyncData->getBytesNoCopy())->fCompletion);
+    }
 
     if (arguments->structureInputDescriptor) {
-        return target->postElementValues(arguments->structureInputDescriptor);
+        ret = target->postElementValues(arguments->structureInputDescriptor, timeout, completion);
     } else {
-        return target->postElementValues((const uint8_t*)arguments->structureInput,
-                                         arguments->structureInputSize);
+        ret = target->postElementValues((const uint8_t *)arguments->structureInput, arguments->structureInputSize, timeout, completion);
     }
+
+exit:
+    if (ret && arguments->asyncWakePort) {
+        target->_pending->removeObject(asyncData);
+        target->release();
+        OSSafeReleaseNULL(asyncData);
+    }
+    return ret;
 }
 
-IOReturn IOHIDLibUserClient::postElementValues(IOMemoryDescriptor *desc)
+IOReturn IOHIDLibUserClient::postElementValues(IOMemoryDescriptor * desc, uint32_t timeout, IOHIDCompletion * completion)
 {
-    IOReturn    ret = kIOReturnError;
-    uint8_t     *elementData;
-    IOMemoryMap *mapping = NULL;
-    uint32_t    elementLength;
+    IOReturn      ret     = kIOReturnBadArgument;
+    IOMemoryMap * mapping = NULL;
+    uint8_t     * elementData;
+    uint32_t      elementLength;
 
-    require_action(fClientOpened, exit, ret = kIOReturnNotOpen; HIDLibUserClientLogError("Client not opened"););
-    require_action(fValid, exit, ret = kIOReturnNotPermitted; HIDLibUserClientLogError("Client not permitted"););
+    __Require_Action(fClientOpened, exit, ret = kIOReturnNotOpen; HIDLibUserClientLogError("Client not opened"));
+    __Require_Action(!fClientSeized, exit, ret = kIOReturnExclusiveAccess; HIDLibUserClientLogError("Client is seized"));
+    __Require_Action(fValid, exit, ret = kIOReturnNotPermitted; HIDLibUserClientLogError("Client not permitted"));
+    __Require((elementLength = (uint32_t)desc->getLength()), exit);
+    __Require_Action((mapping = desc->map()), exit, ret = kIOReturnNoMemory);
+    __Require_Action(elementData = reinterpret_cast<uint8_t*>(mapping->getVirtualAddress()), exit, ret = kIOReturnNoMemory);
 
-    elementLength = (uint32_t)desc->getLength();
-    if (elementLength) {
-        mapping = desc->map();
-        require(mapping, exit);
-        elementData = reinterpret_cast<uint8_t*>(mapping->getVirtualAddress());
-
-        if (elementData) {
-            ret = postElementValues(elementData, elementLength);
-        } else {
-            ret = kIOReturnNoMemory;
-        }
-    } else {
-        ret = kIOReturnBadArgument;
-    }
+    ret = postElementValues(elementData, elementLength, timeout, completion);
+    __Require_noErr_Action(ret, exit, HIDLibUserClientLogError("postElementValues failed: 0x%x", ret));
 
 exit:
     OSSafeReleaseNULL(mapping);
-
-    if (ret != kIOReturnSuccess) {
-        HIDLibUserClientLogError("postElementValues failed: 0x%x", (unsigned int)ret);
-    }
     return ret;
 }
 
-IOReturn IOHIDLibUserClient::postElementValues (const uint8_t * data, uint32_t dataSize)
+IOReturn IOHIDLibUserClient::postElementValues(const uint8_t * data, uint32_t dataSize, uint32_t timeout, IOHIDCompletion * completion)
 {
-    IOReturn    ret = kIOReturnError;
+    IOReturn ret = kIOReturnError;
 
-    require_action(data, exit, ret =kIOReturnBadArgument);
-    require_action(dataSize, exit, ret =kIOReturnBadArgument);
+    __Require_Action(fClientOpened, exit, ret = kIOReturnNotOpen);
+    __Require_Action(!fClientSeized, exit, ret = kIOReturnExclusiveAccess);
+    __Require_Action(fValid, exit, ret = kIOReturnNotPermitted);
+    __Require_Action(fNub && !isInactive(), exit, ret = kIOReturnNotAttached);
+    __Require_Action(data && dataSize, exit, ret = kIOReturnBadArgument);
 
-    require_action(fClientOpened, exit, ret = kIOReturnNotOpen);
-    require_action(fValid, exit, ret = kIOReturnNotPermitted);
-    
-    if (fNub && !isInactive()) {
-        ret = fNub->postElementTransaction(data, dataSize);
-    }
-    
+    ret = fNub->postElementTransaction(data, dataSize, timeout, completion);
+    __Require_noErr_Action(ret, exit, HIDLibUserClientLogError("postElementValues failed: 0x%x", ret));
+
 exit:
-    if (ret != kIOReturnSuccess) {
-        HIDLibUserClientLogError("postElementValues failed: 0x%x", (unsigned int)ret);
+    return ret;
+}
+
+void IOHIDLibUserClient::CommitComplete(void *param, IOReturn res, UInt32 remaining)
+{
+    fGate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &IOHIDLibUserClient::CommitCompleteGated), param, (void *)(intptr_t)res, (void *)(intptr_t)remaining);
+}
+
+IOReturn IOHIDLibUserClient::CommitCompleteGated(void * param, IOReturn res, UInt32 remaining)
+{
+    IOReturn                   ret       = kIOReturnError;
+    io_user_reference_t        args[2]   = {0};
+    OSValueObject<AsyncCommitParam>  * asyncData = (OSValueObject<AsyncCommitParam> *)param;
+    AsyncCommitParam         * pb        = NULL;
+    IOHIDOOBReportDescriptor * buff;
+
+    __Require(asyncData, exit);
+
+    pb = (AsyncCommitParam *)asyncData->getBytesNoCopy();
+
+    if ((buff = OSDynamicCast(IOHIDOOBReportDescriptor, pb->elementData))) {
+        args[0] = buff->getLength();
+        if ((buff->mapping = pb->elementData->createMappingInTask(fClient, 0, kIOMapAnywhere | kIOMapReadOnly, 0, args[0]))) {
+            args[1] = (uint64_t)buff->mapping->getAddress();
+            queue_enter(&fReportList, buff, IOHIDOOBReportDescriptor *, qc);
+        } else {
+            HIDLibUserClientLogError("createMappingInTask failed");
+            OSSafeReleaseNULL(buff);
+            args[0] = 0;
+            res = kIOReturnNoMemory;
+        }
+    } else if (pb->elementData) {
+        pb->elementData->release();
     }
 
-    return ret;
+    ret = sendAsyncResult64(pb->fAsyncRef, res, args, 2);
+    if (ret) {
+        HIDLibUserClientLogError("Async commit result dropped: 0x%x", ret);
+        if (buff) {
+            releaseReport(buff->mapping->getAddress());
+        }
+    }
+
+    _pending->removeObject(asyncData);
+    asyncData->release();
+
+exit:
+    if (_pending->getCount() == 0) {
+        fGate->commandWakeup(&_pending);
+    }
+    // Match retain in _updateElementValues/_postElementValues
+    release();
+    return kIOReturnSuccess;
 }
 
 IOReturn IOHIDLibUserClient::_getReport(IOHIDLibUserClient * target, void * reference __unused, IOExternalMethodArguments * arguments)
 {
-    
-    OSData *asyncData = NULL;
+    IOReturn                   ret        = kIOReturnNoMemory;
+    OSValueObject<AsyncReportParam> * asyncData  = NULL;
+    uint32_t                   timeout    = 0;
+    IOHIDCompletion          * completion = NULL;
+    IOBufferMemoryDescriptor * mem        = NULL;
+    AsyncReportParam           pb;
 
-    if ( arguments->asyncWakePort ) {
-        IOReturn        ret;
-        AsyncParam pb;
-        
+    if (arguments->asyncWakePort) {
         target->retain();
-        
+
         bcopy(arguments->asyncReference, pb.fAsyncRef, sizeof(OSAsyncReference64));
-        pb.fAsyncCount = arguments->asyncReferenceCount;
         pb.fCompletion.target = target;
         pb.fCompletion.action = OSMemberFunctionCast(IOHIDCompletionAction, target, &IOHIDLibUserClient::ReqComplete);
 
-        
-        asyncData = OSData::withBytes(&pb, sizeof(AsyncParam));
-        if(!asyncData) {
-            target->release();
-            return kIOReturnNoMemory;
-        }
-        
-        // save reference of itself to release in report completion
-        ((AsyncParam*)asyncData->getBytesNoCopy())->fCompletion.parameter = asyncData;
-        
+        __Require((asyncData = OSValueObject<AsyncReportParam>::withValue(pb)), exit);
+        ((AsyncReportParam *)asyncData->getBytesNoCopy())->fCompletion.parameter = asyncData;
         target->_pending->setObject(asyncData);
-        
-        if ( arguments->structureOutputDescriptor ) {
-            IOBufferMemoryDescriptor *  mem;
-            
-            mem = IOBufferMemoryDescriptor::withCapacity(arguments->structureOutputDescriptorSize, kIODirectionIn);
-            if(mem) {
-                ret = target->getReport(mem, &(arguments->structureOutputDescriptorSize), (IOHIDReportType)arguments->scalarInput[0], (uint32_t)arguments->scalarInput[1], (uint32_t)arguments->scalarInput[2], &(((AsyncParam*)asyncData->getBytesNoCopy())->fCompletion));
-                if (ret == kIOReturnSuccess) {
-                    ret = arguments->structureOutputDescriptor->prepare();
-                    if (ret == kIOReturnSuccess) {
-                        arguments->structureOutputDescriptor->writeBytes(0, mem->getBytesNoCopy(), arguments->structureOutputDescriptorSize);
-                        arguments->structureOutputDescriptor->complete();
-                    }
-                }
-                mem->release();
-            }
-            else {
-                ret = kIOReturnNoMemory;
-            }
-        }
-        else {
-            ret = target->getReport(arguments->structureOutput, &(arguments->structureOutputSize), (IOHIDReportType)arguments->scalarInput[0], (uint32_t)arguments->scalarInput[1], (uint32_t)arguments->scalarInput[2], &(((AsyncParam*)asyncData->getBytesNoCopy())->fCompletion));
-        }
-            
-        if ( ret ) {
-            if (asyncData) {
-                target->_pending->removeObject(asyncData);
-                asyncData->release();
-            }
-            target->release();
-        }
-        return ret;
-    }
-    if ( arguments->structureOutputDescriptor ) {
 
-        IOReturn ret;
-        IOBufferMemoryDescriptor *  mem;
+        timeout = (uint32_t)arguments->scalarInput[2];
+        completion = &(((AsyncReportParam *)asyncData->getBytesNoCopy())->fCompletion);
+    }
 
-        mem = IOBufferMemoryDescriptor::withCapacity(arguments->structureOutputDescriptorSize, kIODirectionIn);
-        if(mem) {
-            ret = target->getReport(mem, &(arguments->structureOutputDescriptorSize), (IOHIDReportType)arguments->scalarInput[0], (uint32_t)arguments->scalarInput[1]);
-            if (ret == kIOReturnSuccess) {
-                ret = arguments->structureOutputDescriptor->prepare();
-                if (ret == kIOReturnSuccess) {
-                    arguments->structureOutputDescriptor->writeBytes(0, mem->getBytesNoCopy(), arguments->structureOutputDescriptorSize);
-                    arguments->structureOutputDescriptor->complete();
-                }
-            }
-            mem->release();
+    if (arguments->structureOutputDescriptor) {
+        __Require((mem = IOHIDOOBReportDescriptor::inTaskWithBytes(kernel_task, NULL, arguments->structureOutputDescriptorSize, kIODirectionOutIn)), exit);
+
+        __Require_noErr((ret = target->getReport(mem, &(arguments->structureOutputDescriptorSize), (IOHIDReportType)arguments->scalarInput[0], (uint32_t)arguments->scalarInput[1], timeout, completion)), exit);
+
+        if (!completion) {
+            __Require_noErr((ret = arguments->structureOutputDescriptor->prepare()), exit);
+            arguments->structureOutputDescriptor->writeBytes(0, mem->getBytesNoCopy(), arguments->structureOutputDescriptorSize);
+            arguments->structureOutputDescriptor->complete();
         }
-        else {
-            ret = kIOReturnNoMemory;
-        }
-        
-        return ret;
+
+    } else {
+        ret = target->getReport(arguments->structureOutput, &(arguments->structureOutputSize), (IOHIDReportType)arguments->scalarInput[0], (uint32_t)arguments->scalarInput[1], timeout, completion);
     }
-    else {
-        return target->getReport(arguments->structureOutput, &(arguments->structureOutputSize), (IOHIDReportType)arguments->scalarInput[0], (uint32_t)arguments->scalarInput[1]);
+
+exit:
+    if (ret && arguments->asyncWakePort) {
+        target->_pending->removeObject(asyncData);
+        target->release();
+        OSSafeReleaseNULL(asyncData);
     }
+    OSSafeReleaseNULL(mem);
+    return ret;
 }
 
-IOReturn IOHIDLibUserClient::getReport(void *reportBuffer, uint32_t *pOutsize, IOHIDReportType reportType, uint32_t reportID, uint32_t timeout, IOHIDCompletion * completion)
+IOReturn IOHIDLibUserClient::getReport(void * reportBuffer, uint32_t * pOutsize, IOHIDReportType reportType, uint32_t reportID, uint32_t timeout, IOHIDCompletion * completion)
 {
-    IOReturn                ret = kIOReturnBadArgument;
-    IOMemoryDescriptor *    mem;
-    
-    // VTN3: Is there a real maximum report size? It looks like the current limit is around
-    // 1024 bytes, but that will (or has) changed. 65536 is above every upper limit
-    // I have seen by a few factors.
-    if (*pOutsize > 0x10000) {
-        HIDLibUserClientLogError("called with an irrationally large output size: %lu", (long unsigned) *pOutsize);
-    }
-    else {
-        mem = IOBufferMemoryDescriptor::withCapacity(*pOutsize, kIODirectionInOut);
-        if(mem) {
-            mem->prepare(kIODirectionInOut); 
-            ret = getReport(mem, pOutsize, reportType, reportID, timeout, completion);
-            mem->readBytes(0, reportBuffer, *pOutsize);
-            mem->complete();
-            mem->release();
-        }
-        else {
-            ret =  kIOReturnNoMemory;
-        }
+    IOReturn             ret = kIOReturnBadArgument;
+    IOMemoryDescriptor * mem = NULL;
+
+    __Require_Action(*pOutsize <= 0x10000, exit, HIDLibUserClientLogError("called with an irrationally large output size: %u", *pOutsize));
+    __Require_Action((mem = IOHIDOOBReportDescriptor::inTaskWithBytes(kernel_task, NULL, *pOutsize, kIODirectionOutIn)), exit, ret = kIOReturnNoMemory);
+
+    __Require_noErr_Action((ret = getReport(mem, pOutsize, reportType, reportID, timeout, completion)), exit, HIDLibUserClientLogError("getReport failed: 0x%x", ret));
+    if (!completion) {
+        mem->readBytes(0, reportBuffer, *pOutsize);
     }
 
-    if (ret != kIOReturnSuccess) {
-        HIDLibUserClientLogError("getReport failed: 0x%x", (unsigned int)ret);
-    }
-
+exit:
+    OSSafeReleaseNULL(mem);
     return ret;
 }
 
 IOReturn IOHIDLibUserClient::getReport(IOMemoryDescriptor * mem, uint32_t * pOutsize, IOHIDReportType reportType, uint32_t reportID, uint32_t timeout, IOHIDCompletion * completion)
 {
-    IOReturn ret = kIOReturnBadArgument;
-    
-    require_action(fClientOpened, exit, ret = kIOReturnNotOpen; HIDLibUserClientLogError("Client not opened"););
-    require_action(fValid, exit, ret = kIOReturnNotPermitted; HIDLibUserClientLogError("Client not permitted"););
-    
-    // VTN3: Is there a real maximum report size? It looks like the current limit is around
-    // 1024 bytes, but that will (or has) changed. 65536 is above every upper limit
-    // I have seen by a few factors.
-    if (*pOutsize > 0x10000) {
-        HIDLibUserClientLogError("called with an irrationally large output size: %lu", (long unsigned) *pOutsize);
-    }
-    else if (fNub && !isInactive()) {
-        ret = mem->prepare();
-        if(ret == kIOReturnSuccess) {
-            if (completion) {
-                AsyncParam * pb = (AsyncParam*)((OSData*)completion->parameter)->getBytesNoCopy();
-                pb->fMax        = *pOutsize;
-                pb->fMem        = mem;
-                pb->reportType  = reportType;
+    IOReturn           ret = kIOReturnBadArgument;
+    AsyncReportParam * pb;
 
-                mem->retain();
-                
-                ret = fNub->getReport(mem, reportType, reportID, timeout, completion);
-                if (ret != kIOReturnSuccess) {
-                    mem->complete();
-                    mem->release();
-                }
-            }
-            else {
-                ret = fNub->getReport(mem, reportType, reportID);
+    __Require_Action(fClientOpened, exit, ret = kIOReturnNotOpen; HIDLibUserClientLogError("Client not opened"));
+    __Require_Action(!fClientSeized, exit, ret = kIOReturnExclusiveAccess; HIDLibUserClientLogError("Client is seized"));
+    __Require_Action(fValid, exit, ret = kIOReturnNotPermitted; HIDLibUserClientLogError("Client not permitted"));
+    __Require_Action(fNub && !isInactive(), exit, ret = kIOReturnNotAttached);
+    __Require_Action(*pOutsize <= 0x10000, exit, HIDLibUserClientLogError("called with an irrationally large output size: %u", *pOutsize));
+    __Require_noErr((ret = mem->prepare(kIODirectionInOut)), exit);
 
-                // make sure the element values are updated.
-                if (ret == kIOReturnSuccess)
-                    fNub->handleReport(mem, reportType, kIOHIDReportOptionNotInterrupt);
-                    
-                *pOutsize = (uint32_t)mem->getLength();
-                mem->complete();
-            }
+    if (completion) {
+        pb              = (AsyncReportParam*)((OSValueObject<AsyncReportParam>*)completion->parameter)->getBytesNoCopy();
+        pb->fMem        = mem;
+        pb->reportType  = reportType;
+        mem->retain();
+
+        ret = fNub->getReport(mem, reportType, reportID, timeout, completion);
+        if (ret != kIOReturnSuccess) {
+            mem->complete();
+            mem->release();
         }
-    }
-    else {
-        ret = kIOReturnNotAttached;
+
+    } else {
+        ret = fNub->getReport(mem, reportType, reportID);
+        if (ret == kIOReturnSuccess) {
+            // Update element values
+            fNub->handleReport(mem, reportType, kIOHIDReportOptionNotInterrupt);
+        }
+
+        *pOutsize = (uint32_t)mem->getLength();
+        mem->complete();
     }
 
 exit:
+
+    if (ret == kIOReturnSuccess) {
+        ++fGetReportCnt;
+    }
+    else {
+        ++fGetReportErrCnt;
+    }
     return ret;
 }
 
 IOReturn IOHIDLibUserClient::_setReport(IOHIDLibUserClient * target, void * reference __unused, IOExternalMethodArguments * arguments)
 {
-    IOReturn ret = kIOReturnError;
-    OSData*  asyncData = NULL;
+    IOReturn                   ret        = kIOReturnNoMemory;
+    OSValueObject<AsyncReportParam> * asyncData  = NULL;
+    uint32_t                   timeout    = 0;
+    IOHIDCompletion          * completion = NULL;
+    IOBufferMemoryDescriptor * mem        = NULL;
+    AsyncReportParam           pb;
 
-    if ( arguments->asyncWakePort ) {
-        
-        AsyncParam pb;
+    if (arguments->asyncWakePort) {
         target->retain();
         
         bcopy(arguments->asyncReference, pb.fAsyncRef, sizeof(OSAsyncReference64));
-        pb.fAsyncCount = arguments->asyncReferenceCount;
         pb.fCompletion.target = target;
         pb.fCompletion.action = OSMemberFunctionCast(IOHIDCompletionAction, target, &IOHIDLibUserClient::ReqComplete);
         
-        asyncData = OSData::withBytes(&pb, sizeof(AsyncParam));
-        if (!asyncData) {
-            target->release();
-            return kIOReturnNoMemory;
-        }
-        
-        // save reference of itself to release in report completion
-        ((AsyncParam*)asyncData->getBytesNoCopy())->fCompletion.parameter = asyncData;
+        __Require((asyncData = OSValueObject<AsyncReportParam>::withValue(pb)), exit);
+        ((AsyncReportParam *)asyncData->getBytesNoCopy())->fCompletion.parameter = asyncData;
         target->_pending->setObject(asyncData);
-        
-        if ( arguments->structureInputDescriptor )
-            ret = target->setReport( arguments->structureInputDescriptor, (IOHIDReportType)arguments->scalarInput[0], (uint32_t)arguments->scalarInput[1],(uint32_t)arguments->scalarInput[2], &(((AsyncParam*)asyncData->getBytesNoCopy())->fCompletion));
-        else
-            ret = target->setReport(arguments->structureInput, arguments->structureInputSize, (IOHIDReportType)arguments->scalarInput[0], (uint32_t)arguments->scalarInput[1], (uint32_t)arguments->scalarInput[2], &(((AsyncParam*)asyncData->getBytesNoCopy())->fCompletion));
-            
-        if ( ret ) {
-            if (asyncData) {
-                target->_pending->removeObject(asyncData);
-                asyncData->release();
-            }
-            
-            target->release();
-        }
+
+        timeout = (uint32_t)arguments->scalarInput[2];
+        completion = &(((AsyncReportParam *)asyncData->getBytesNoCopy())->fCompletion);
     }
-    else
-        if ( arguments->structureInputDescriptor )
-            ret = target->setReport( arguments->structureInputDescriptor, (IOHIDReportType)arguments->scalarInput[0], (uint32_t)arguments->scalarInput[1]);
-        else
-            ret = target->setReport(arguments->structureInput, arguments->structureInputSize, (IOHIDReportType)arguments->scalarInput[0], (uint32_t)arguments->scalarInput[1]);
-            
+        
+    if (arguments->structureInputDescriptor) {
+        ret = target->setReport(arguments->structureInputDescriptor, (IOHIDReportType)arguments->scalarInput[0], (uint32_t)arguments->scalarInput[1], timeout, completion);
+    } else {
+        ret = target->setReport(arguments->structureInput, arguments->structureInputSize, (IOHIDReportType)arguments->scalarInput[0], (uint32_t)arguments->scalarInput[1], timeout, completion);
+    }
+
+exit:
+    if (ret && arguments->asyncWakePort) {
+        target->_pending->removeObject(asyncData);
+        target->release();
+        OSSafeReleaseNULL(asyncData);
+    }
+    OSSafeReleaseNULL(mem);
     return ret;
 }
 
-IOReturn IOHIDLibUserClient::setReport(const void *reportBuffer, uint32_t reportBufferSize, IOHIDReportType reportType, uint32_t reportID, uint32_t timeout, IOHIDCompletion * completion)
+IOReturn IOHIDLibUserClient::setReport(const void * reportBuffer, uint32_t reportBufferSize, IOHIDReportType reportType, uint32_t reportID, uint32_t timeout, IOHIDCompletion * completion)
 {
-    IOReturn                ret = kIOReturnNoMemory;
-    IOMemoryDescriptor *    mem;
-    
-    mem = IOBufferMemoryDescriptor::withOptions(kIODirectionOutIn |
-                                                kIOMemoryPageable |
-                                                kIOMemoryKernelUserShared,
-                                                reportBufferSize);
+    IOReturn             ret = kIOReturnNoMemory;
+    IOMemoryDescriptor * mem = IOBufferMemoryDescriptor::withOptions(kIODirectionOutIn | kIOMemoryKernelUserShared | kIOMemoryThreadSafe, reportBufferSize);
 
-    if(mem) {
-        if (mem->prepare() == kIOReturnSuccess) {
-            mem->writeBytes(0, reportBuffer, reportBufferSize);
-            mem->complete();
-            ret = setReport(mem, reportType, reportID, timeout, completion);
-            mem->release();
-        }
-    }
+    __Require(mem, exit);
+    mem->writeBytes(0, reportBuffer, reportBufferSize);
+    __Require_noErr_Action((ret = setReport(mem, reportType, reportID, timeout, completion)), exit, HIDLibUserClientLogError("setReport failed: 0x%x", (unsigned int)ret));
 
-    if (ret != kIOReturnSuccess) {
-        HIDLibUserClientLogError("setReport failed: 0x%x", (unsigned int)ret);
-    }
-
+exit:
+    OSSafeReleaseNULL(mem);
     return ret;
 }
 
 IOReturn IOHIDLibUserClient::setReport(IOMemoryDescriptor * mem, IOHIDReportType reportType, uint32_t reportID, uint32_t timeout, IOHIDCompletion * completion)
 {
-    IOReturn            ret;
-    
-    require_action(fClientOpened, exit, ret = kIOReturnNotOpen; HIDLibUserClientLogError("Client not opened"););
-    require_action(fValid, exit, ret = kIOReturnNotPermitted; HIDLibUserClientLogError("Client not permitted"););
+    IOReturn               ret;
+    OSObject             * obj       = NULL;
+    OSObject             * objItr;
+    OSArray              * extended;
+    OSCollectionIterator * itr       = NULL;
+    OSNumber             * num;
+    AsyncReportParam     * pb;
+    uint8_t                excludedReportID;
+    uint8_t                excludedReportType;
 
-    if (fNub && !isInactive()) {
-        ret = mem->prepare();
-        if(ret == kIOReturnSuccess) {
-            OSObject *obj = copyProperty(kIOHIDExtendedDataKey);
-            OSArray *extended = OSDynamicCast(OSArray, obj);
-            if (extended && extended->getCount()) {
-                OSCollectionIterator *itr = OSCollectionIterator::withCollection(extended);
-                if (itr) {
-                    bool done = false;
-                    while (!done) {
-                        OSObject *objItr;
-                        while (!done && (NULL != (objItr = itr->getNextObject()))) {
-                            OSNumber *num = OSDynamicCast(OSNumber, objItr);
-                            if (num) {
-                                uint8_t excludedReportID =  (num->unsigned64BitValue() >> 16) & 0xff;
-                                uint8_t excludedReportType =(num->unsigned64BitValue() >> 24) & 0xff;
+    __Require_Action(fClientOpened, exit, ret = kIOReturnNotOpen; HIDLibUserClientLogError("Client not opened"));
+    __Require_Action(!fClientSeized, exit, ret = kIOReturnExclusiveAccess; HIDLibUserClientLogError("Client is seized"));
+    __Require_Action(fValid, exit, ret = kIOReturnNotPermitted; HIDLibUserClientLogError("Client not permitted"));
+    __Require_Action(fNub && !isInactive(), exit, ret = kIOReturnNotAttached);
+    __Require_noErr((ret = mem->prepare(kIODirectionInOut)), exit);
 
-                                if ((excludedReportID == reportID) && (excludedReportType == (reportType + 1))) {
-                                     // Block
-                                    HIDLibUserClientLogError("%02x/%02x blocked due to lack of privileges", reportID, reportType);
-                                    done = true;
-                                    ret = kIOReturnNotPrivileged;
-                                }
-                            }
-                        }
-                        if (itr->isValid()) {
-                            // Do not block
-                            done = true;
-                        }
-                        else {
-                            // Someone changed the array. Check again.
-                            itr->reset();
-                        }
-                    }
-                    itr->release();
+    obj = copyProperty(kIOHIDExtendedDataKey);
+    extended = OSDynamicCast(OSArray, obj);
+    if ((itr = OSCollectionIterator::withCollection(extended))) {
+        while (true) {
+            itr->reset();
+            while (((objItr = itr->getNextObject()))) {
+                if ((num = OSDynamicCast(OSNumber, objItr))) {
+                    excludedReportID   = (num->unsigned64BitValue() >> 16) & 0xff;
+                    excludedReportType = (num->unsigned64BitValue() >> 24) & 0xff;
+                    __Require_Action(excludedReportID != reportID || excludedReportType != (reportType + 1), exit, ret = kIOReturnNotPrivileged; HIDLibUserClientLogError("%02x/%02x blocked due to lack of privileges", reportID, reportType));
                 }
             }
-            OSSafeReleaseNULL(obj);
-            if (ret == kIOReturnSuccess) {
-                if ( completion ) {
-                    AsyncParam * pb = (AsyncParam*)((OSData*)completion->parameter)->getBytesNoCopy();
-                    pb->fMax        = (UInt32)mem->getLength();
-                    pb->fMem        = mem;
-                    pb->reportType    = reportType;
-
-                    mem->retain();
-
-                    ret = fNub->setReport(mem, reportType, reportID, timeout, completion);
-                    if (ret != kIOReturnSuccess) {
-                        mem->complete();
-                        mem->release();
-                    }
-                }
-                else {
-                    ret = fNub->setReport(mem, reportType, reportID);
-
-                    // make sure the element values are updated.
-                    if (ret == kIOReturnSuccess)
-                        fNub->handleReport(mem, reportType, kIOHIDReportOptionNotInterrupt);
-
-                    mem->complete();
-                }
+            // Check if the list changed during iteration
+            if (itr->isValid()) {
+                break;
             }
         }
     }
-    else
-        ret = kIOReturnNotAttached;
+
+    if (completion) {
+        pb             = (AsyncReportParam*)((OSValueObject<AsyncReportParam>*)completion->parameter)->getBytesNoCopy();
+        pb->fMem       = mem;
+        pb->reportType = reportType;
+        mem->retain();
+
+        ret = fNub->setReport(mem, reportType, reportID, timeout, completion);
+        if (ret != kIOReturnSuccess) {
+            mem->complete();
+            mem->release();
+        }
+    }
+    else {
+        ret = fNub->setReport(mem, reportType, reportID);
+        // Update element values
+        if (ret == kIOReturnSuccess) {
+            fNub->handleReport(mem, reportType, kIOHIDReportOptionNotInterrupt);
+        }
+        mem->complete();
+    }
 
 exit:
+    OSSafeReleaseNULL(obj);
+    OSSafeReleaseNULL(itr);
+
+    if (ret == kIOReturnSuccess) {
+        ++fSetReportCnt;
+    }
+    else {
+        ++fSetReportErrCnt;
+    }
     return ret;
 }
 
 void IOHIDLibUserClient::ReqComplete(void *param, IOReturn res, UInt32 remaining)
 {
-    fGate->runAction(OSMemberFunctionCast(IOCommandGate::Action,
-                                          this,
-                                          &IOHIDLibUserClient::ReqCompleteGated),
-                     param,
-                     (void*)(intptr_t)res,
-                     (void*)(intptr_t)remaining);
+    fGate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &IOHIDLibUserClient::ReqCompleteGated), param, (void *)(intptr_t)res, (void *)(intptr_t)remaining);
 }
 
-IOReturn IOHIDLibUserClient::ReqCompleteGated(void *param, IOReturn res, UInt32 remaining)
+IOReturn IOHIDLibUserClient::ReqCompleteGated(void * param, IOReturn res, UInt32 remaining)
 {
-    io_user_reference_t args[1];
-    OSData* asyncData =  (OSData*)param;
-    AsyncParam * pb = NULL;
-    
-    // Do we care about return type of handler
-    // This is no way propogated to user
-    
-    require(asyncData, exit);
-    
-    pb = (AsyncParam*)asyncData->getBytesNoCopy();
-    
+    IOReturn                   ret       = kIOReturnError;
+    io_user_reference_t        args[2]   = {0};
+    OSValueObject<AsyncReportParam> * asyncData = (OSValueObject<AsyncReportParam> *)param;
+    AsyncReportParam         * pb        = NULL;
+    IOHIDOOBReportDescriptor * buff;
+
+    __Require(asyncData, exit);
+
+    pb = (AsyncReportParam *)asyncData->getBytesNoCopy();
+
     if(res == kIOReturnSuccess) {
-        args[0] = (io_user_reference_t)(pb->fMax - remaining);
-        
-        // make sure the element values are updated.
-        if (fNub && !isInactive())
+        // Update element values
+        if (fNub && !isInactive()) {
             fNub->handleReport(pb->fMem, pb->reportType, kIOHIDReportOptionNotInterrupt);
-    } else {
-        args[0] = 0;
+        }
     }
-    
-    if (pb->fMem) {
+
+    if ((buff = OSDynamicCast(IOHIDOOBReportDescriptor, pb->fMem))) {
+        args[0] = buff->getLength();
+        if ((buff->mapping = pb->fMem->createMappingInTask(fClient, 0, kIOMapAnywhere | kIOMapReadOnly, 0, args[0]))) {
+            args[1] = (uint64_t)buff->mapping->getAddress();
+            queue_enter(&fReportList, buff, IOHIDOOBReportDescriptor *, qc);
+        } else {
+            HIDLibUserClientLogError("createMappingInTask failed");
+            OSSafeReleaseNULL(buff);
+            args[0] = 0;
+            res = kIOReturnNoMemory;
+        }
+    } else if (pb->fMem) {
         pb->fMem->complete();
         pb->fMem->release();
     }
 
-    sendAsyncResult64(pb->fAsyncRef, res, args, 1);
+    ret = sendAsyncResult64(pb->fAsyncRef, res, args, 2);
+    if (ret) {
+        HIDLibUserClientLogError("Async report result dropped: 0x%x", ret);
+        if (buff) {
+            releaseReport(buff->mapping->getAddress());
+        }
+    }
 
     _pending->removeObject(asyncData);
-    
     asyncData->release();
-    
+
 exit:
-    // wake thread that might be sleeping on termination path
-    // since we don't have any pending terminations we must wake
     if (_pending->getCount() == 0) {
         fGate->commandWakeup(&_pending);
     }
-    
+    // Match retain in _getReport/_setReport
     release();
-    
     return kIOReturnSuccess;
 }
-
 
 // This section is to track all user queues and hand out unique tokens for
 // particular queues. vtn3
@@ -1923,7 +2126,9 @@ u_int IOHIDLibUserClient::createTokenForQueue(IOHIDEventQueue *queue)
         index++;
     
     if (index < (UINT_MAX - kIOHIDLibUserClientQueueTokenOffset)) {
+        IOLockLock(_queueLock);
     	fQueueMap->setObject(index, queue);
+        IOLockUnlock(_queueLock);
     	result = index + kIOHIDLibUserClientQueueTokenOffset;
     }
     else {
@@ -1940,7 +2145,9 @@ void IOHIDLibUserClient::removeQueueFromMap(IOHIDEventQueue *queue)
 
     for (u_int index = 0; NULL != (obj = fQueueMap->getObject(index)); index++)
         if (obj == queue) {
+            IOLockLock(_queueLock);
             fQueueMap->replaceObject(index, kOSBooleanFalse);
+            IOLockUnlock(_queueLock);
         }
 }
 
@@ -2004,50 +2211,96 @@ IOHIDLibUserClient::attach(IOService * provider)
 }
 
 IOReturn
-IOHIDLibUserClient::processElement(IOHIDElementValue *element, IOHIDEventQueue *queue)
+IOHIDLibUserClient::processElement(IOHIDElementValue *element, IOHIDReportElementQueue *queue)
 {
     IOReturn status = kIOReturnNoMemory;
     bool ret;
     mach_vm_address_t reportAddress;
-    UInt32 dataSize;
-
+    IOHIDElementOOBValue oobElement;
     UInt32 reportSize = ELEMENT_VALUE_REPORT_SIZE(element);
+
     if (reportSize < fReportLimit) {
         // Align to dword
         uint32_t enqueueSize = ALIGN_DATA_SIZE(element->totalSize);
-        ret = queue->enqueue((void*)element, enqueueSize);
+        ret = handleEnqueue((void*)element, enqueueSize, queue);
         return ret ? kIOReturnSuccess : kIOReturnNoMemory;
     }
 
-    IOHIDOOBReportDescriptor *md = IOHIDOOBReportDescriptor::inTaskWithBytes(fClient, element->value, reportSize, kIODirectionInOut);
-    require_action(md, exit, ret = kIOReturnNoMemory;
-                   HIDLibUserClientLogError("Unable to create large report descriptor. Dropping large report."));
+    IOHIDOOBReportDescriptor * md = IOHIDOOBReportDescriptor::inTaskWithBytes(fClient, element->value, reportSize, kIODirectionInOut);
+    __Require_Action(md, exit, HIDLibUserClientLogError("Unable to create large report descriptor. Dropping large report."));
 
     reportAddress = (mach_vm_address_t)md->getBytesNoCopy();
-    require_action(reportAddress, exit, ret = kIOReturnNoMemory;
-                   HIDLibUserClientLogError("Unable to create large report map in user task. Dropping large report."));
+    __Require_Action(reportAddress, exit, HIDLibUserClientLogError("Unable to create large report map in user task. Dropping large report."));
 
-    queue_enter(&fOOBReports, md, IOHIDOOBReportDescriptor *, qc);
+    queue_enter(&fReportList, md, IOHIDOOBReportDescriptor *, qc);
     md->retain();
 
-    bcopy(&reportAddress, &element->value[0], sizeof(reportAddress));
-    element->flags = kIOHIDElementValueOOBReport;
-    dataSize = ELEMENT_VALUE_HEADER_SIZE(element) + sizeof(reportAddress);
-    dataSize = ALIGN_DATA_SIZE(dataSize);
-    ret = queue->enqueue((void*)element, dataSize);
-    if (!ret) {
-        HIDLibUserClientLogError("Failed to enqueue oversized report.");
-        releaseReport(reportAddress);
-    } else {
-        status = kIOReturnSuccess;
-    }
-    // Unset OOB flag, since next element may not be OOB if element is variable sized.
-    element->flags &= ~kIOHIDElementValueOOBReport;
+    memcpy(&oobElement, element, ELEMENT_VALUE_HEADER_SIZE(element));
+    memcpy(&oobElement.address, &reportAddress, sizeof(reportAddress));
+    oobElement.flags |= kIOHIDElementValueOOBReport;
+    ret = handleEnqueue((void*)&oobElement, sizeof(oobElement), queue);
+    __Require_Action(ret, exit, releaseReport(reportAddress); HIDLibUserClientLogError("Failed to enqueue oversized report."));
 
+    status = kIOReturnSuccess;
 exit:
     OSSafeReleaseNULL(md);
+    return status;
+}
+
+Boolean
+IOHIDLibUserClient::handleEnqueue(void *queueData, UInt32 dataSize, IOHIDReportElementQueue *queue)
+{
+    Boolean status = false;
+
+    if (!queue->pendingReports()) {
+        status = queue->enqueue(queueData, dataSize);
+    }
+
+    if (status == false && !canDropReport() && fClientOpened && !fClientSeized) {
+        HIDLibUserClientLog("Wait for space available in queue");
+        assert(fWL->inGate());
+        queue->setPendingReports();
+        IOHIDBlockedReport reportStruct;
+        queue_enter(&fBlockedReports, &reportStruct, IOHIDBlockedReport*, qc);
+        fGate->commandSleep(&reportStruct);
+        while(!canDropReport() && fClientOpened && !fClientSeized) {
+            status = queue->enqueue(queueData, dataSize);
+
+            if (status == true) {
+                break;
+            }
+            
+            HIDLibUserClientLog("Wait for space available in queue");
+            fGate->commandSleep(&reportStruct);
+        }
+        queue_remove(&fBlockedReports, &reportStruct, IOHIDBlockedReport *, qc);
+        if (!queue_empty(&fBlockedReports)) {
+            fGate->commandWakeup(queue_first(&fBlockedReports));
+        } else {
+            queue->clearPendingReports();
+            if (!fClientOpened) {
+                HIDLibUserClientLog("Waking close thread");
+                fGate->commandWakeup(&fBlockedReports);
+            }
+        }
+    }
 
     return status;
+}
+
+bool
+IOHIDLibUserClient::canDropReport()
+{
+    // kIOHIDOptionsPrivateTypeNoDroppedReports must be used to prevent dropping reports
+    if (!(fCachedOptionBits & kIOHIDOptionsPrivateTypeNoDroppedReports)) {
+        return true;
+    }
+
+    if (fClientSuspended && !(fCachedOptionBits & kIOHIDOptionsPrivateTypeIgnoreTaskSuspend)) {
+        return true;
+    }
+
+    return false;
 }
 
 void
@@ -2061,20 +2314,46 @@ IOHIDLibUserClient::_releaseReport(IOHIDLibUserClient *target,
 void
 IOHIDLibUserClient::releaseReport(mach_vm_address_t reportToken)
 {
-    IOHIDOOBReportDescriptor* md = nullptr;
-    IOHIDOOBReportDescriptor* tmp;
+    IOHIDOOBReportDescriptor * md = NULL;
+    IOHIDOOBReportDescriptor * tmp = NULL;
 
-    queue_iterate(&fOOBReports, tmp, IOHIDOOBReportDescriptor *, qc) {
-        if ((mach_vm_address_t)tmp->getBytesNoCopy() == reportToken) {
+    queue_iterate(&fReportList, tmp, IOHIDOOBReportDescriptor *, qc) {
+        if (tmp->mapping) {
+            if (tmp->mapping->getAddress() == reportToken) {
+                md = tmp;
+                break;
+            }
+        } else if ((mach_vm_address_t)tmp->getBytesNoCopy() == reportToken) {
+            // No mapping means the descriptor was created on the sync path,
+            // so getBytesNoCopy() is guaranteed to return a userspace address.
             md = tmp;
             break;
         }
     }
 
-    if (md) {
-        queue_remove(&fOOBReports, md, IOHIDOOBReportDescriptor *, qc);
-        OSSafeReleaseNULL(md);
-    } else {
-        HIDLibUserClientLogError("Unable to find report descriptor for address %#llx", reportToken);
+    __Require_Action(md, exit, HIDLibUserClientLogError("Unable to find report descriptor"));
+    queue_remove(&fReportList, md, IOHIDOOBReportDescriptor *, qc);
+
+    OSSafeReleaseNULL(md->mapping);
+    OSSafeReleaseNULL(md);
+exit:
+    return;
+}
+
+IOReturn
+IOHIDLibUserClient::_resumeReports(IOHIDLibUserClient *target,
+                                   void *reference,
+                                   IOExternalMethodArguments *arguments)
+{
+    target->resumeReports();
+    return kIOReturnSuccess;
+}
+
+void
+IOHIDLibUserClient::resumeReports()
+{
+    if (!queue_empty(&fBlockedReports)) {
+        HIDLibUserClientLog("Waking due to space available in queue");
+        fGate->commandWakeup(queue_first(&fBlockedReports));
     }
 }

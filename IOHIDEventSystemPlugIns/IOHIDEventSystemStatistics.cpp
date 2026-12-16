@@ -8,7 +8,6 @@
  */
 
 #include <new>
-#include <AggregateDictionary/ADClient.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/hid/IOHIDSessionFilterPlugIn.h>
 #include <IOKit/hid/IOHIDEventSystemPrivate.h>
@@ -28,45 +27,38 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include "IOHIDEventSystemStatistics.h"
-#include "IOHIDDebug.h"
 #include "CF.h"
-#include <WirelessDiagnostics/AWDSimpleMetrics.h>
-#include "IOHIDFamilyCoverHESTEvents.hpp"
-#include "AWDMetricIds_IOHIDFamily.h"
+#include <CoreAnalytics/CoreAnalytics.h>
+#include <xpc/xpc.h>
 
-#define kAggregateDictionaryKeyboardEnumerationCountKey         "com.apple.iokit.hid.keyboard.enumerationCount"
-#define kAggregateDictionaryHomeButtonWakeCountKey              "com.apple.iokit.hid.homeButton.wakeCount"
-#define kAggregateDictionaryPowerButtonWakeCountKey             "com.apple.iokit.hid.powerButton.wakeCount"
-#define kAggregateDictionaryPowerButtonSleepCountKey            "com.apple.iokit.hid.powerButton.sleepCount"
+#define kCoreAnalyticsDictionaryAppleButtonEvents               "com.apple.iokit.hid.button"
+#define kCoreAnalyticsDictionaryHomeButtonWakeCountKey          "homeButtonWakeCount"
+#define kCoreAnaltycisDictionaryHomeButtonActionCountKey        "homeButtonActionCount"
+#define kCoreAnalyticsDictionaryPowerButtonWakeCountKey         "powerButtonWakeCount"
+#define kCoreAnalyticsDictionaryPowerButtonSleepCountKey        "powerButtonSleepCount"
 
-#define kAggregateDictionaryButtonsHighLatencyCountKey          "com.apple.iokit.hid.buttons.highLatencyCount"
-#define kAggregateDictionaryButtonsHighLatencyMinMS             10000
+#define kCoreAnalyticsDictionaryAppleKeyboardEvents                 "com.apple.iokit.hid.keyboard"
+#define kCoreAnalyticsDictionaryAppleKeyboardEnumerationCountKey    "enumerationCount"
+#define kCoreAnalyticsDictionaryAppleKeyboardCharacterCountKey      "characterKeyCount"
+#define kCoreAnalyticsDictionaryAppleKeyboardSymbolCountKey         "symbolKeyCount"
+#define kCoreAnalyticsDictionaryAppleKeyboardSpacebarCountKey       "spacebarKeyCount"
+#define kCoreAnalyticsDictionaryAppleKeyboardArrowCountKey          "arrowKeyCount"
+#define kCoreAnalyticsDictionaryAppleKeyboardCursorCountKey         "cursorKeyCount"
+#define kCoreAnalyticsDictionaryAppleKeyboardModifierCountKey       "modifierKeyCount"
 
-#define kAggregateDictionaryMotionAccelSampleCount              "com.apple.CoreMotion.Accel.SampleCount"
-#define kAggregateDictionaryMotionGyroSampleCount               "com.apple.CoreMotion.Gyro.SampleCount"
-#define kAggregateDictionaryMotionMagSampleCount                "com.apple.CoreMotion.Mag.SampleCount"
-#define kAggregateDictionaryMotionPressureSampleCount           "com.apple.CoreMotion.Pressure.SampleCount"
-#define kAggregateDictionaryMotionDeviceMotionSampleCount       "com.apple.CoreMotion.DeviceMotion.SampleCount"
+#define kCoreAnalyticsDictionaryAppleMultiPressEvents               "com.apple.iohid.buttons.doublePressTiming"
+#define kCoreAnalyticsDictionaryAppleMultiPressFailIntervalsKey     "PressFailureTime"
+#define kCoreAnalyticsDictionaryAppleMultiPressPassIntervalsKey     "PressSuccessTime"
 
-#define kAggregateDictionaryMotionFlushInterval 60.0
+#define kCoreAnalyticsDictionaryAppleCrownEvents                            "com.apple.iokit.hid.crown"
+#define kCoreAnalyticsDictionaryAppleCrownClockwiseRotationKey              "clockwiseRotation"
+#define kCoreAnalyticsDictionaryAppleCrownCounterclockwiseRotationKey       "counterclockwiseRotation"
+#define kCoreAnalyticsDictionaryAppleCrownPressCountKey                     "pressCount"
 
-#define kAggregateDictionaryAppleKeyboardCharacterCountKey      "com.apple.iokit.hid.keyboard.characterKey.count"
-#define kAggregateDictionaryAppleKeyboardSymbolCountKey         "com.apple.iokit.hid.keyboard.symbolKey.count"
-#define kAggregateDictionaryAppleKeyboardSpacebarCountKey       "com.apple.iokit.hid.keyboard.spacebarKey.count"
-#define kAggregateDictionaryAppleKeyboardArrowCountKey          "com.apple.iokit.hid.keyboard.arrowKey.count"
-#define kAggregateDictionaryAppleKeyboardCursorCountKey         "com.apple.iokit.hid.keyboard.cursorKey.count"
-#define kAggregateDictionaryAppleKeyboardModifierCountKey       "com.apple.iokit.hid.keyboard.modifierKey.count"
 
-#define kAggregateDictionaryCoverHESOpenCount                   "com.apple.iokit.hid.hes.openCount"
-#define kAggregateDictionaryCoverHESCloseCount                  "com.apple.iokit.hid.hes.closeCount"
-#define kAggregateDictionaryCoverHESUsedRecently                "com.apple.iokit.hid.hes.usedRecently"
-#define kAggregateDictionaryCoverHESToggled50ms                 "com.apple.iokit.hid.hes.toggled50ms"
-#define kAggregateDictionaryCoverHESToggled50to100ms            "com.apple.iokit.hid.hes.toggled50to100ms"
-#define kAggregateDictionaryCoverHESToggled100to250ms           "com.apple.iokit.hid.hes.toggled100to250ms"
-#define kAggregateDictionaryCoverHESToggled250to500ms           "com.apple.iokit.hid.hes.toggled250to500ms"
-#define kAggregateDictionaryCoverHESToggled500to1000ms          "com.apple.iokit.hid.hes.toggled500to1000ms"
-#define kAggregateDictionaryCoverHESUnknownStateEnterCount      "com.apple.iokit.hid.hes.unknownStateEnterCount"
-#define kAggregateDictionaryCoverHESUnknownStateExitCount       "com.apple.iokit.hid.hes.unknownStateExitCount"
+#define kMaxMultiPressTime (2 * NSEC_PER_SEC)
+
+#define ABS_TO_NS(t,b)               ((t * (b).numer)/ (b).denom)
 
 #define kAppleVendorID 1452
 
@@ -74,7 +66,6 @@
 #define kIOHIDEventSystemStatisticsFactory CFUUIDGetConstantUUIDWithBytes(kCFAllocatorSystemDefault, 0x07, 0x2B, 0xC0, 0x77, 0xE9, 0x84, 0x4C, 0x2A, 0xBB, 0x72, 0xD4, 0x76, 0x9C, 0xE4, 0x4F, 0xAF)
 
 extern "C" void * IOHIDEventSystemStatisticsFactory(CFAllocatorRef allocator, CFUUIDRef typeUUID);
-static mach_timebase_info_data_t    sTimebaseInfo;
 
 //------------------------------------------------------------------------------
 // IOHIDEventSystemStatisticsFactory
@@ -130,14 +121,11 @@ _displayState(1),
 _displayToken(0),
 _dispatch_queue(0),
 _pending_source(0),
-_last_motionstat_ts(0),
-_keyServices(NULL),
-_hesServices(NULL)
+_keyServices(NULL)
 {
     bzero(&_pending_buttons, sizeof(_pending_buttons));
-    bzero(&_pending_motionstats, sizeof(_pending_motionstats));
     bzero(&_pending_keystats, sizeof(_pending_keystats));
-    bzero(&_pending_hesstats, sizeof(_pending_hesstats));
+    bzero(&_pending_crownstats, sizeof(_pending_crownstats));
     CFPlugInAddInstanceForFactory( factoryID );
 }
 //------------------------------------------------------------------------------
@@ -221,22 +209,19 @@ boolean_t IOHIDEventSystemStatistics::open(IOHIDSessionRef session, IOOptionBits
     (void)options;
     
     _keyServices = CFSetCreateMutable(kCFAllocatorDefault, 0, &kCFTypeSetCallBacks);
-    _hesServices = CFSetCreateMutable(kCFAllocatorDefault, 0, &kCFTypeSetCallBacks);
     
     _attachEvent = IOHIDEventCreateKeyboardEvent(kCFAllocatorDefault, 0,
                                                  kHIDPage_AppleVendorSmartCover,
                                                  kHIDUsage_AppleVendorSmartCover_Attach,
                                                  0, 0);
+
+    _multiPressServices = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+
+    mach_timebase_info(&_timeInfo);
     
-    if (!_keyServices || !_hesServices || !_attachEvent) {
+    if (!_keyServices || !_attachEvent || !_multiPressServices) {
         return false;
     }
-    
-    _awdConnection = std::make_shared<awd::AWDServerConnection>(AWDComponentId_IOHIDFamily);
-    
-    _awdConnection->RegisterQueriableMetricCallbackForIdentifier(AWDComponentId_IOHIDFamily, ^(uint32_t metricId __unused) {
-
-    });
     return true;
 }
 
@@ -258,22 +243,15 @@ void IOHIDEventSystemStatistics::close(IOHIDSessionRef session, IOOptionBits opt
         _keyServices = NULL;
     }
     
-    if (_keyServices) {
-        CFRelease(_keyServices);
-        _keyServices = NULL;
-    }
-    
-    if (_hesServices) {
-        CFRelease(_hesServices);
-        _hesServices = NULL;
-    }
-    
     if (_attachEvent) {
         CFRelease(_attachEvent);
         _attachEvent = NULL;
     }
-    
-    _awdConnection.reset();
+
+    if (_multiPressServices) {
+        CFRelease(_multiPressServices);
+        _multiPressServices = NULL;
+    }
 }
 
 //------------------------------------------------------------------------------
@@ -285,43 +263,96 @@ void IOHIDEventSystemStatistics::registerService(void * self, IOHIDServiceRef se
 }
 void IOHIDEventSystemStatistics::registerService(IOHIDServiceRef service)
 {
-    IOHIDEventRef copiedEvent;
+    registerKeyboardService(service);
+    registerMultiPressService(service);
+    registerCrownService(service);
+    registerButtonService(service);
+}
+
+void IOHIDEventSystemStatistics::registerKeyboardService(IOHIDServiceRef service)
+{
+    if (!IOHIDServiceConformsTo(service, kHIDPage_GenericDesktop, kHIDUsage_GD_Keyboard)) {
+        return;
+    }
+
+    CFTypeRef   obj;
+    uint32_t    vendorID = 0;
     
-    if ( (copiedEvent = IOHIDServiceCopyEvent(service, kIOHIDEventTypeKeyboard, _attachEvent, 0)) )
-    {
-        CFRelease(copiedEvent);
-        
-        if (_hesServices)
-            CFSetAddValue(_hesServices, service);
-        
-        HIDLogDebug("HES service registered");
+    obj = IOHIDServiceGetProperty(service, CFSTR(kIOHIDVendorIDKey));
+    if (obj && CFGetTypeID(obj) == CFNumberGetTypeID()) {
+        CFNumberGetValue((CFNumberRef)obj, kCFNumberIntType, &vendorID);
     }
     
-    if ( IOHIDServiceConformsTo(service, kHIDPage_GenericDesktop, kHIDUsage_GD_Keyboard) )
-    {
-        CFTypeRef   obj;
-        uint32_t    vendorID = 0;
-        
-        obj = IOHIDServiceGetProperty(service, CFSTR(kIOHIDVendorIDKey));
-        if (obj && CFGetTypeID(obj) == CFNumberGetTypeID())
-            CFNumberGetValue((CFNumberRef)obj, kCFNumberIntType, &vendorID);
-        
-        // Check for Apple vendorID.
-        if (vendorID != kAppleVendorID)
-            return;
-
-        // Check for AccessoryID Bus transport.
-        obj = IOHIDServiceGetProperty(service, CFSTR(kIOHIDTransportKey));
-        if (!obj || CFGetTypeID(obj) != CFStringGetTypeID() || !CFEqual((CFStringRef)obj, CFSTR(kIOHIDTransportAIDBValue)))
-            return;
-
-        ADClientAddValueForScalarKey(CFSTR(kAggregateDictionaryKeyboardEnumerationCountKey), 1);
-        
-        if (_keyServices)
-            CFSetAddValue(_keyServices, service);
-        
-        HIDLogDebug("Apple Keyboard registered");
+    // Check for Apple vendorID.
+    if (vendorID != kAppleVendorID) {
+        return;
     }
+
+    // Check for AccessoryID Bus transport.
+    obj = IOHIDServiceGetProperty(service, CFSTR(kIOHIDTransportKey));
+    if (!obj || CFGetTypeID(obj) != CFStringGetTypeID() || !CFEqual((CFStringRef)obj, CFSTR(kIOHIDTransportAIDBValue))) {
+        return;
+    }
+
+    _pending_keystats.enumeration_count++;
+    
+    if (_keyServices) {
+        CFSetAddValue(_keyServices, service);
+    }
+    
+    HIDLogDebug("Apple Keyboard registered");
+}
+
+void IOHIDEventSystemStatistics::registerMultiPressService(IOHIDServiceRef service)
+{
+    CFTypeRef enabledProp = IOHIDServiceGetProperty(service, CFSTR(kIOHIDKeyboardPressCountTrackingEnabledKey));
+    if (!enabledProp) {
+        return;
+    }
+
+    bool isEnabled = false;
+    if (CFGetTypeID(enabledProp) == CFBooleanGetTypeID()) {
+        CFBooleanRef boolVal = (CFBooleanRef)enabledProp;
+        isEnabled = boolVal == kCFBooleanTrue;
+    } else if (CFGetTypeID(enabledProp) == CFNumberGetTypeID()) {
+        CFNumberRef enabledNum = (CFNumberRef)enabledProp;
+        uint64_t enabledVal = 0;
+        CFNumberGetValue(enabledNum, kCFNumberLongLongType, &enabledVal);
+        isEnabled = enabledVal != 0;
+    }
+
+    if (isEnabled && _multiPressServices) {
+        CFMutableDictionaryRef mpServiceDict = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        if (mpServiceDict) {
+            CFTypeRef multiPressUsages = IOHIDServiceGetProperty(service, CFSTR(kIOHIDKeyboardPressCountUsagePairsKey));
+            if (multiPressUsages) {
+                CFDictionarySetValue(mpServiceDict, CFSTR("MultiPressUsages"), multiPressUsages);
+            }
+            CFDictionarySetValue(_multiPressServices, service, mpServiceDict);
+            HIDLogDebug("Added MultiPress Analytics for service:%@ %@", IOHIDServiceGetRegistryID(service), multiPressUsages);
+            CFRelease(mpServiceDict);
+        }
+    }
+}
+
+void IOHIDEventSystemStatistics::registerCrownService(IOHIDServiceRef service)
+{
+    if (!IOHIDServiceConformsTo(service, kHIDPage_AppleVendorLisa, kHIDUsage_AppleVendorLisa_Crown)) {
+        return;
+    }
+    _crownService = service;
+    
+    HIDLogDebug("Crown service registered");
+}
+
+void IOHIDEventSystemStatistics::registerButtonService(IOHIDServiceRef service)
+{
+    if (!IOHIDServiceConformsTo(service, kHIDPage_Telephony, kHIDUsage_Tfon_Phone)) {
+        return;
+    }
+    _buttonService = service;
+    
+    HIDLogDebug("Button service registered");
 }
 
 //------------------------------------------------------------------------------
@@ -338,11 +369,11 @@ void IOHIDEventSystemStatistics::unregisterService(IOHIDServiceRef service)
         
         HIDLogDebug("Apple Keyboard unregistered");
     }
-    
-    if (_hesServices && CFSetGetValue(_hesServices, service)) {
-        CFSetRemoveValue(_hesServices, service);
-        
-        HIDLogDebug("HES service unregistered");
+
+    if (_multiPressServices && CFDictionaryContainsKey(_multiPressServices, service)) {
+        CFDictionaryRemoveValue(_multiPressServices, service);
+
+        HIDLogDebug("MultiPress service removed: %@", IOHIDServiceGetRegistryID(service));
     }
 }
 
@@ -413,14 +444,6 @@ CFTypeRef IOHIDEventSystemStatistics::getPropertyForClient (CFStringRef key, CFT
             debug.SetValueForKey(CFSTR("KeyboardServices"), kbcServices.Reference());
         }
 
-        if (_hesServices) {
-            __block CFMutableArrayRefWrap hesServices;
-            _IOHIDCFSetApplyBlock (_keyServices, ^(CFTypeRef value) {
-                hesServices.Append(IOHIDServiceGetRegistryID((IOHIDServiceRef)value));
-            });
-            debug.SetValueForKey(CFSTR("HESServices"), hesServices.Reference());
-        }
-
         result = CFRetain(debug.Reference());
     }
 
@@ -438,62 +461,64 @@ void IOHIDEventSystemStatistics::handlePendingStats(void * self)
 void IOHIDEventSystemStatistics::handlePendingStats()
 {
     __block Buttons               buttons          = {};
-    __block MotionStats           motionStats      = {};
     __block KeyStats              keyStats         = {};
-    __block HESStats              hesStats         = {};
+    __block CrownStats            crownStats       = {};
     CFMutableDictionaryRefWrap    adclientKeys     = NULL;
     
     dispatch_sync(_dispatch_queue, ^{
         bcopy(&_pending_buttons, &buttons, sizeof(Buttons));
         bzero(&_pending_buttons, sizeof(Buttons));
-
-        bcopy(&_pending_motionstats, &motionStats, sizeof(MotionStats));
-        bzero(&_pending_motionstats, sizeof(MotionStats));
         
         bcopy(&_pending_keystats, &keyStats, sizeof(KeyStats));
         bzero(&_pending_keystats, sizeof(KeyStats));
         
-        bcopy(&_pending_hesstats, &hesStats, sizeof(HESStats));
-        bzero(&_pending_hesstats, sizeof(HESStats));
+        bcopy(&_pending_crownstats, &crownStats, sizeof(CrownStats));
+        bzero(&_pending_crownstats, sizeof(CrownStats));
+
     });
     
-    adclientKeys.SetValueForKey(CFSTR(kAggregateDictionaryHomeButtonWakeCountKey), buttons.home_wake);
-    adclientKeys.SetValueForKey(CFSTR(kAggregateDictionaryPowerButtonWakeCountKey), buttons.power_wake);
-    adclientKeys.SetValueForKey(CFSTR(kAggregateDictionaryPowerButtonSleepCountKey), buttons.power_sleep);
-    adclientKeys.SetValueForKey(CFSTR(kAggregateDictionaryButtonsHighLatencyCountKey), buttons.high_latency);
+    analytics_send_event_lazy(kCoreAnalyticsDictionaryAppleButtonEvents, ^xpc_object_t {
+        xpc_object_t keyDictionary = xpc_dictionary_create(NULL, NULL, 0);
+        xpc_dictionary_set_uint64(keyDictionary, kCoreAnalyticsDictionaryHomeButtonWakeCountKey, buttons.home_wake);
+        xpc_dictionary_set_uint64(keyDictionary, kCoreAnaltycisDictionaryHomeButtonActionCountKey, buttons.home_action);
+        xpc_dictionary_set_uint64(keyDictionary, kCoreAnalyticsDictionaryPowerButtonWakeCountKey, buttons.power_wake);
+        xpc_dictionary_set_uint64(keyDictionary, kCoreAnalyticsDictionaryPowerButtonSleepCountKey, buttons.power_sleep);
 
-    adclientKeys.SetValueForKey(CFSTR(kAggregateDictionaryMotionAccelSampleCount), motionStats.accel_count);
-    adclientKeys.SetValueForKey(CFSTR(kAggregateDictionaryMotionGyroSampleCount), motionStats.gyro_count);
-    adclientKeys.SetValueForKey(CFSTR(kAggregateDictionaryMotionMagSampleCount), motionStats.mag_count);
-    adclientKeys.SetValueForKey(CFSTR(kAggregateDictionaryMotionPressureSampleCount), motionStats.pressure_count);
-    adclientKeys.SetValueForKey(CFSTR(kAggregateDictionaryMotionDeviceMotionSampleCount), motionStats.devmotion_count);
+        return keyDictionary;
+    });
     
     HIDLogDebug("Apple Keyboard char: %d symbol: %d spacebar: %d arrow: %d cursor: %d modifier: %d ",
                 keyStats.character_count, keyStats.symbol_count, keyStats.spacebar_count,
                 keyStats.arrow_count, keyStats.cursor_count, keyStats.modifier_count);
     
-    adclientKeys.SetValueForKey(CFSTR(kAggregateDictionaryAppleKeyboardCharacterCountKey), keyStats.character_count);
-    adclientKeys.SetValueForKey(CFSTR(kAggregateDictionaryAppleKeyboardSymbolCountKey), keyStats.symbol_count);
-    adclientKeys.SetValueForKey(CFSTR(kAggregateDictionaryAppleKeyboardSpacebarCountKey), keyStats.spacebar_count);
-    adclientKeys.SetValueForKey(CFSTR(kAggregateDictionaryAppleKeyboardArrowCountKey), keyStats.arrow_count);
-    adclientKeys.SetValueForKey(CFSTR(kAggregateDictionaryAppleKeyboardCursorCountKey), keyStats.cursor_count);
-    adclientKeys.SetValueForKey(CFSTR(kAggregateDictionaryAppleKeyboardModifierCountKey), keyStats.modifier_count);
+
+    analytics_send_event_lazy(kCoreAnalyticsDictionaryAppleKeyboardEvents, ^xpc_object_t {
+        xpc_object_t keyDictionary = xpc_dictionary_create(NULL, NULL, 0);
+
+        xpc_dictionary_set_uint64(keyDictionary, kCoreAnalyticsDictionaryAppleKeyboardEnumerationCountKey, keyStats.enumeration_count);
+        xpc_dictionary_set_uint64(keyDictionary, kCoreAnalyticsDictionaryAppleKeyboardCharacterCountKey, keyStats.character_count);
+        xpc_dictionary_set_uint64(keyDictionary, kCoreAnalyticsDictionaryAppleKeyboardSymbolCountKey, keyStats.symbol_count);
+        xpc_dictionary_set_uint64(keyDictionary, kCoreAnalyticsDictionaryAppleKeyboardSpacebarCountKey, keyStats.spacebar_count);
+        xpc_dictionary_set_uint64(keyDictionary, kCoreAnalyticsDictionaryAppleKeyboardArrowCountKey, keyStats.arrow_count);
+        xpc_dictionary_set_uint64(keyDictionary, kCoreAnalyticsDictionaryAppleKeyboardCursorCountKey, keyStats.cursor_count);
+        xpc_dictionary_set_uint64(keyDictionary, kCoreAnalyticsDictionaryAppleKeyboardModifierCountKey, keyStats.modifier_count);
+
+        return keyDictionary;
+    });
     
-    HIDLogDebug("Cover HES open: %d close: %d <50ms: %d 50-100ms: %d 100-250ms: %d 250-500ms: %d 500-1000ms: %d",
-                hesStats.open_count, hesStats.close_count, hesStats.toggled_50ms,
-                hesStats.toggled_50_100ms, hesStats.toggled_100_250ms, hesStats.toggled_250_500ms, hesStats.toggled_500_1000ms);
-    
-    adclientKeys.SetValueForKey(CFSTR(kAggregateDictionaryCoverHESOpenCount), hesStats.open_count);
-    adclientKeys.SetValueForKey(CFSTR(kAggregateDictionaryCoverHESCloseCount), hesStats.close_count);
-    adclientKeys.SetValueForKey(CFSTR(kAggregateDictionaryCoverHESToggled50ms), hesStats.toggled_50ms);
-    adclientKeys.SetValueForKey(CFSTR(kAggregateDictionaryCoverHESToggled50to100ms), hesStats.toggled_50_100ms);
-    adclientKeys.SetValueForKey(CFSTR(kAggregateDictionaryCoverHESToggled100to250ms), hesStats.toggled_100_250ms);
-    adclientKeys.SetValueForKey(CFSTR(kAggregateDictionaryCoverHESToggled250to500ms), hesStats.toggled_250_500ms);
-    adclientKeys.SetValueForKey(CFSTR(kAggregateDictionaryCoverHESToggled500to1000ms), hesStats.toggled_500_1000ms);
-    adclientKeys.SetValueForKey(CFSTR(kAggregateDictionaryCoverHESUnknownStateEnterCount), hesStats.unknownStateEnter);
-    adclientKeys.SetValueForKey(CFSTR(kAggregateDictionaryCoverHESUnknownStateExitCount), hesStats.unknownStateExit);
-    
-    ADClientBatchKeys(adclientKeys.Reference(), NULL);
+    if(crownStats.updated) {
+        
+        HIDLogDebug("Crown stats clockwise rotation: %d counterclockwise rotation: %d press count: %d",
+               crownStats.rotation_clockwise, crownStats.rotation_counterclockwise, crownStats.press_count);
+        
+        analytics_send_event_lazy(kCoreAnalyticsDictionaryAppleCrownEvents, ^xpc_object_t {
+            xpc_object_t keyDictionary = xpc_dictionary_create(NULL, NULL, 0);
+            xpc_dictionary_set_uint64(keyDictionary, kCoreAnalyticsDictionaryAppleCrownClockwiseRotationKey, crownStats.rotation_clockwise);
+            xpc_dictionary_set_int64(keyDictionary, kCoreAnalyticsDictionaryAppleCrownCounterclockwiseRotationKey, crownStats.rotation_counterclockwise);
+            xpc_dictionary_set_uint64(keyDictionary, kCoreAnalyticsDictionaryAppleCrownPressCountKey, crownStats.press_count);
+            return keyDictionary;
+        });
+    }
 }
 
 //------------------------------------------------------------------------------
@@ -548,146 +573,23 @@ bool IOHIDEventSystemStatistics::collectKeyStats(IOHIDServiceRef sender, IOHIDEv
     return true;
 }
 
-//------------------------------------------------------------------------------
-// IOHIDEventSystemStatistics::collectHESStats
-//------------------------------------------------------------------------------
-bool IOHIDEventSystemStatistics::collectHESStats(IOHIDServiceRef sender, IOHIDEventRef event)
-{
-    uint16_t            usagePage;
-    uint16_t            usage;
-    bool                down;
-    uint64_t            ts;
-    static uint64_t     lastOpenTS = 0;
-    bool    result      =  false;
-    
-    if (sender == NULL || _hesServices == NULL)
-        return result;
-    
-    // Collect stats only for keyboard events.
-    if (IOHIDEventGetType(event) != kIOHIDEventTypeKeyboard) {
-        return result;
-    }
-    
-    // Check if the event is from a registered HES service.
-    if (!CFSetGetValue(_hesServices, sender)) {
-        return result;
-    }
-    
-    usagePage = IOHIDEventGetIntegerValue(event, kIOHIDEventFieldKeyboardUsagePage);
-    usage     = IOHIDEventGetIntegerValue(event, kIOHIDEventFieldKeyboardUsage);
-    down      = (IOHIDEventGetIntegerValue(event, kIOHIDEventFieldKeyboardDown) == 1);
-    ts        = IOHIDEventGetTimeStamp(event);
-    
-    if (usagePage != kHIDPage_AppleVendorSmartCover) {
-        return result;
+static bool isMultiPressUsage(CFTypeRef usages, CFIndex usagePage, CFIndex usage) {
+    if (usages == NULL) {
+        return true;
     }
 
-    awdmetrics::IOHIDFamilyCoverHESTEvents  metric;
-    
-    if (usage == kHIDUsage_AppleVendorSmartCover_Open) {
-        result = true;
-        if (!down) {
-            HIDLogDebug("Cover HES open");
-            _pending_hesstats.open_count++;
-             metric.openCount (_pending_hesstats.open_count);
-            lastOpenTS = ts;
-        } else {
-            HIDLogDebug("Cover HES close");
-            _pending_hesstats.close_count++;
-            metric.closeCount(_pending_hesstats.close_count);
-            // Compute MS since last cover open.
-            if (ts >= lastOpenTS) {
-                uint64_t elapsedMS = _IOHIDGetTimestampDelta(ts, lastOpenTS, kMillisecondScale);
-                
-                if (elapsedMS < 50) {
-                    HIDLogDebug("Cover HES toggle <50ms: %llu", elapsedMS);
-                    _pending_hesstats.toggled_50ms++;
-                    metric.toggled50ms (_pending_hesstats.toggled_50ms);
-                }
-                else if (elapsedMS < 100) {
-                    HIDLogDebug("Cover HES toggle 50 to 100ms: %llu", elapsedMS);
-                    _pending_hesstats.toggled_50_100ms++;
-                    metric.toggled50100ms (_pending_hesstats.toggled_50_100ms);
-                }
-                else if (elapsedMS < 250) {
-                    HIDLogDebug("Cover HES toggle 100 to 250ms: %llu", elapsedMS);
-                    _pending_hesstats.toggled_100_250ms++;
-                    metric.toggled100250ms (_pending_hesstats.toggled_100_250ms);
+    CFIndex usagePair = (usagePage << 16) | usage;
+    CFNumberRef usagePairNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &usagePair);
+    bool isUsage = true;
 
-                }
-                else if (elapsedMS < 500) {
-                    HIDLogDebug("Cover HES toggle 250 to 500ms: %llu", elapsedMS);
-                    _pending_hesstats.toggled_250_500ms++;
-                     metric.toggled250500ms (_pending_hesstats.toggled_250_500ms);
-                }
-                else if (elapsedMS < 1000) {
-                    HIDLogDebug("Cover HES toggle 500 to 1000ms: %llu", elapsedMS);
-                    _pending_hesstats.toggled_500_1000ms++;
-                    metric.toggled5001000ms(_pending_hesstats.toggled_500_1000ms);
-                }
-            }
-        }
-        AWDPostMetric (AWDMetricId_IOHIDFamily_CoverHESTEvents, metric);
-    } else if ( usage == kHIDUsage_AppleVendorSmartCover_StateUnknown) {
-        result = true;
-        if (down) {
-            HIDLogDebug("Cover HES unknown state enter");
-            _pending_hesstats.unknownStateEnter++;
-            metric.unknownStateEnter(_pending_hesstats.unknownStateEnter);
-        } else {
-            HIDLogDebug("Cover HES unknown state exit");
-            _pending_hesstats.unknownStateExit++;
-            metric.unknownStateExit(_pending_hesstats.unknownStateExit);
-        }
-        AWDPostMetric (AWDMetricId_IOHIDFamily_CoverHESTEvents, metric);
-    }
-    // Return true to signal AggD update.
-    return result;
-}
-
-//------------------------------------------------------------------------------
-// IOHIDEventSystemStatistics::collectMotionStats
-//------------------------------------------------------------------------------
-bool IOHIDEventSystemStatistics::collectMotionStats(IOHIDServiceRef sender __unused, IOHIDEventRef event)
-{
-    // Synchronize writing to motionstats on the session queue
-    switch (IOHIDEventGetType(event)) {
-        case kIOHIDEventTypeAccelerometer:
-            _pending_motionstats.accel_count++;
-            break;
-        case kIOHIDEventTypeGyro:
-            _pending_motionstats.gyro_count++;
-            break;
-        case kIOHIDEventTypeCompass:
-            _pending_motionstats.mag_count++;
-            break;
-        case kIOHIDEventTypeAtmosphericPressure:
-            _pending_motionstats.pressure_count++;
-            break;
-        case kIOHIDEventTypeVendorDefined:
-            if (IOHIDEventGetIntegerValue(event, kIOHIDEventFieldVendorDefinedUsagePage) == kHIDPage_AppleVendorMotion &&
-                IOHIDEventGetIntegerValue(event, kIOHIDEventFieldVendorDefinedUsage) == kHIDUsage_AppleVendorMotion_DeviceMotion) {
-                _pending_motionstats.devmotion_count++;
-            }
-            break;
+    if (CFGetTypeID(usages) == CFArrayGetTypeID()) {
+        CFArrayRef usagePairArray = (CFArrayRef)usages;
+        CFRange range = CFRangeMake(0, CFArrayGetCount(usagePairArray));
+        isUsage = CFArrayContainsValue(usagePairArray, range, usagePairNum);
     }
 
-    uint64_t event_ts = IOHIDEventGetTimeStamp(event);
-    uint64_t elapsed_ts = event_ts - _last_motionstat_ts;
-    if ( sTimebaseInfo.denom == 0 ) {
-        (void) mach_timebase_info(&sTimebaseInfo);
-    }
-    elapsed_ts = elapsed_ts * sTimebaseInfo.numer / sTimebaseInfo.denom;
-    float elapsed_secs = (float)elapsed_ts / NSEC_PER_SEC;
-
-    // signal aggd low priority queue if >1min has passed since last committed sample
-    // this is easier than tracking the first uncommitted sample
-    if (elapsed_secs > kAggregateDictionaryMotionFlushInterval) {
-        _last_motionstat_ts = event_ts;
-        return true; // signal pending source
-    } else {
-        return false;
-    }
+    CFRelease(usagePairNum);
+    return isUsage;
 }
 
 //------------------------------------------------------------------------------
@@ -705,32 +607,12 @@ IOHIDEventRef IOHIDEventSystemStatistics::filter(IOHIDServiceRef sender, IOHIDEv
         if ( event ) {
             bool signal = false;
             
-            if (collectHESStats(sender, event)) {
-                
-                signal = true;
-            }
-            else if (collectKeyStats(sender, event)) {
+            if (collectKeyStats(sender, event)) {
                 
                 signal = true;
             }
             else if ((IOHIDEventGetType(event) == kIOHIDEventTypeKeyboard)
                 && (IOHIDEventGetIntegerValue(event, kIOHIDEventFieldKeyboardUsagePage) == kHIDPage_Consumer)) {
-                
-                if (IOHIDEventGetLatency(event, kMillisecondScale) > kAggregateDictionaryButtonsHighLatencyMinMS) {
-                
-                    switch (IOHIDEventGetIntegerValue(event, kIOHIDEventFieldKeyboardUsage) ) {
-                        case kHIDUsage_Csmr_Menu:
-                        case kHIDUsage_Csmr_Power:
-                        case kHIDUsage_Csmr_VolumeDecrement:
-                        case kHIDUsage_Csmr_VolumeIncrement:
-                            HIDLogDebug("Recording high latency button event");
-                            _pending_buttons.high_latency++;
-                            signal = true;
-                            break;
-                        default:
-                            break;
-                    }
-                }
                 
                 if (IOHIDEventGetIntegerValue(event, kIOHIDEventFieldKeyboardDown)) {
                     
@@ -740,6 +622,13 @@ IOHIDEventRef IOHIDEventSystemStatistics::filter(IOHIDServiceRef sender, IOHIDEv
                         case kHIDUsage_Csmr_Menu:
                             if ( !_displayState )
                                 _pending_buttons.home_wake++;
+                            else
+                                _pending_buttons.home_action++;
+                            //For button presses specifically on the crown, aggregate in crown stats
+                            if((sender == _buttonService) && _crownService) {
+                                _pending_crownstats.press_count++;
+                                _pending_crownstats.updated = true;
+                            }
                             break;
                         case kHIDUsage_Csmr_Power:
                             if ( !_displayState )
@@ -752,13 +641,88 @@ IOHIDEventRef IOHIDEventSystemStatistics::filter(IOHIDServiceRef sender, IOHIDEv
                             break;
                     }
                 }
-            }
-            else {
-                signal = collectMotionStats(sender, event);
+            } else if((sender == _crownService) && (IOHIDEventGetType(event) == kIOHIDEventTypeScroll)) {
+                int32_t scrollValue = (int32_t)IOHIDEventGetIntegerValue(event, kIOHIDEventFieldScrollY);
+                signal = true;
+                
+                if (scrollValue > 0) {
+                    _pending_crownstats.rotation_clockwise += scrollValue;
+                    _pending_crownstats.updated = true;
+                } else if (scrollValue < 0) {
+                    _pending_crownstats.rotation_counterclockwise += scrollValue;
+                    _pending_crownstats.updated = true;
+                } else {
+                    signal = false;
+                }
             }
 
-            if ( signal )
+            if ( signal ) {
                 dispatch_source_merge_data(_pending_source, 1);
+            }
+
+            if (sender && _multiPressServices && CFDictionaryContainsKey(_multiPressServices, sender)) {
+                CFTypeRef obj = CFDictionaryGetValue(_multiPressServices, sender);
+                if (CFGetTypeID(obj) == CFDictionaryGetTypeID()) {
+                    CFMutableDictionaryRef mpServiceInfo = (CFMutableDictionaryRef)obj;
+                    uint64_t eventTime = ABS_TO_NS(IOHIDEventGetTimeStampOfType(event, kIOHIDEventTimestampTypeAbsolute), _timeInfo);
+                    CFIndex eventPressCount = IOHIDEventGetIntegerValue(event, kIOHIDEventFieldKeyboardPressCount);
+                    CFIndex eventState = IOHIDEventGetIntegerValue(event, kIOHIDEventFieldKeyboardDown);
+                    CFIndex eventUsagePage = IOHIDEventGetIntegerValue(event, kIOHIDEventFieldKeyboardUsagePage);
+                    CFIndex eventUsage = IOHIDEventGetIntegerValue(event, kIOHIDEventFieldKeyboardUsage);
+                    CFIndex eventLongPress = IOHIDEventGetIntegerValue(event, kIOHIDEventFieldKeyboardLongPress);
+                    IOHIDEventPhaseBits eventPhase = IOHIDEventGetPhase(event);
+                    CFTypeRef usages = CFDictionaryGetValue(mpServiceInfo, CFSTR("MultiPressUsages"));
+                    bool eventMultiPressUsage =  isMultiPressUsage(usages, eventUsagePage, eventUsage);
+
+                    if (eventState && eventMultiPressUsage && !(eventPhase & kIOHIDEventPhaseEnded) && !eventLongPress) {
+                        uint64_t prevEventTime = 0;
+                        uint64_t prevPressCount = 0;
+                        uint64_t pressInterval = 0;
+
+                        obj = CFDictionaryGetValue(mpServiceInfo, CFSTR("PressCount"));
+                        if (obj && CFGetTypeID(obj) == CFNumberGetTypeID()) {
+                            CFNumberGetValue((CFNumberRef)obj, kCFNumberLongLongType, &prevPressCount);
+                        }
+                        obj = CFDictionaryGetValue(mpServiceInfo, CFSTR("MultiPressTime"));
+                        if (obj && CFGetTypeID(obj) == CFNumberGetTypeID()) {
+                            CFNumberGetValue((CFNumberRef)obj, kCFNumberLongLongType, &prevEventTime);
+                        }
+
+                        pressInterval = eventTime - prevEventTime;
+
+                        if (prevPressCount && prevEventTime && prevPressCount == eventPressCount) {
+                            if (pressInterval < kMaxMultiPressTime) {
+                                HIDLogDebug("PressInterval Failed: %llu", pressInterval);
+                                __block uint64_t pressTime = pressInterval;
+                                analytics_send_event_lazy(kCoreAnalyticsDictionaryAppleMultiPressEvents, ^xpc_object_t{
+                                    xpc_object_t keyDictionary = xpc_dictionary_create(NULL, NULL, 0);
+
+                                    xpc_dictionary_set_uint64(keyDictionary, kCoreAnalyticsDictionaryAppleMultiPressFailIntervalsKey, pressTime / NSEC_PER_MSEC);
+
+                                    return keyDictionary;
+                                });
+                            }
+                        } else if (prevPressCount && prevEventTime && prevPressCount < eventPressCount) {
+                            HIDLogDebug("PressInterval Success: %llu", pressInterval);
+                            __block uint64_t pressTime = pressInterval;
+                            analytics_send_event_lazy(kCoreAnalyticsDictionaryAppleMultiPressEvents, ^xpc_object_t{
+                                xpc_object_t keyDictionary = xpc_dictionary_create(NULL, NULL, 0);
+
+                                xpc_dictionary_set_uint64(keyDictionary, kCoreAnalyticsDictionaryAppleMultiPressPassIntervalsKey, pressTime / NSEC_PER_MSEC);
+
+                                return keyDictionary;
+                            });
+                        }
+                        // Set the previous event time info
+                        CFNumberRef eventPressNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberLongLongType, &eventPressCount);
+                        CFNumberRef eventTimeNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberLongLongType, &eventTime);
+                        CFDictionarySetValue(mpServiceInfo, CFSTR("PressCount"), eventPressNum);
+                        CFDictionarySetValue(mpServiceInfo, CFSTR("MultiPressTime"), eventTimeNum);
+                        CFRelease(eventPressNum);
+                        CFRelease(eventTimeNum);
+                    }
+                }
+            }
         }
         
     }

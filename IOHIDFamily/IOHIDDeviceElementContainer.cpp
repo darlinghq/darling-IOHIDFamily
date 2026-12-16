@@ -20,10 +20,10 @@ bool IOHIDDeviceElementContainer::init(void *descriptor,
 {
     bool result = false;
     
-    require(super::init(descriptor, length), exit);
+    __Require(super::init(descriptor, length), exit);
     
-    _reserved = IONew(ExpansionData, 1);
-    require(_reserved, exit);
+    _reserved = IOMallocType(ExpansionData);
+    __Require(_reserved, exit);
     
     bzero(_reserved, sizeof(ExpansionData));
     
@@ -53,7 +53,7 @@ IOHIDDeviceElementContainer *IOHIDDeviceElementContainer::withDescriptor(
 void IOHIDDeviceElementContainer::free()
 {
     if (_reserved) {
-        IODelete(_reserved, ExpansionData, 1);
+        IOFreeType(_reserved, ExpansionData);
     }
     
     super::free();

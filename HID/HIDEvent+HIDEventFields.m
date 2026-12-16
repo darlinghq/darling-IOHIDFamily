@@ -1,11 +1,13 @@
+/*!
+ * HIDEvent+HIDEventFields.m
+ * HID
+ *
+ * Copyright © 2022 Apple Inc. All rights reserved.
+ */
 
-// HIDEvent+HIDEventDesc.m
-// HID
+#import <HID/HIDEvent+HIDEventFields.h>
 
-
-#import "HIDEvent+HIDEventFields.h"
-
-#import "HIDEventFieldsPrivate.h"
+#import <HID/HIDEventFields_Internal.h>
 #import <AssertMacros.h>
 
 NS_ASSUME_NONNULL_BEGIN
@@ -18,10 +20,10 @@ NS_ASSUME_NONNULL_BEGIN
 {
     HIDEventFieldInfo *info = nil;
     NSInteger index = 0;
-    require(block, exit);
+    __Require(block, exit);
     
     info = [self getEventFields];
-    require(info, exit);
+    __Require(info, exit);
     
     while(IS_VALID_EVENT_FIELD(info[index])) {
         block(&info[index]);
@@ -50,7 +52,7 @@ exit:
                 
                 
                 NSInteger selectorValueIndex = 0;
-                NSInteger selectorValue =  [self integerValueForField:hidEventFieldDescTable[index].selectors[selectorIndex].value];
+                NSUInteger selectorValue =  (NSUInteger)[self integerValueForField:hidEventFieldDescTable[index].selectors[selectorIndex].value];
                 
                 while(!info && hidEventFieldDescTable[index].selectors[selectorIndex].selectorTables[selectorValueIndex].eventFieldDescTable
                       != NULL) {

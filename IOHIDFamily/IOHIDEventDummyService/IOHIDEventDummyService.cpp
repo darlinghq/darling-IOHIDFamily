@@ -33,14 +33,14 @@ bool IOHIDEventDummyService::handleStart(IOService* provider)
 {
     bool result = false;
     _interface = OSDynamicCast(IOHIDInterface, provider);
-    require(_interface, exit);
+    __Require(_interface, exit);
 
-    require_action(_interface->open(this, 0,
+    __Require_Action(_interface->open(this, 0,
                                    nullptr,
                                    nullptr),
                    exit,
-                   HIDLogError("0x%llx: IOHIDEventDummyService failed to open IOHIDInterface",
-                               getRegistryEntryID()));
+                   HIDLogError("%s:0x%llx: failed to open %s:0x%llx",
+                               getName(), getRegistryEntryID(), _interface->getName(), _interface->getRegistryEntryID()));
     result = true;
 exit:
     return result;

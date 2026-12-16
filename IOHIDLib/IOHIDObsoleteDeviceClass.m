@@ -27,7 +27,6 @@
 #import "IOHIDQueueClass.h"
 #import "HIDLibElement.h"
 #import <IOKit/hid/IOHIDLibPrivate.h>
-#import "IOHIDDebug.h"
 #import <AssertMacros.h>
 #import "IOHIDTransactionClass.h"
 
@@ -195,19 +194,21 @@ static IOReturn _getElementValue(void *iunknown,
         return kIOReturnBadArgument;
     }
     
-    IOReturn ret = kIOReturnError;
+    IOReturn ret = kIOReturnBadArgument;
     IOHIDElementRef elementRef = [super getElement:(uint32_t)elementCookie];
     HIDLibElement *element;
     IOHIDValueRef value;
     uint32_t length;
-    
+
+    __Require(elementRef, exit);
+
     ret = [super getValue:elementRef
                     value:&value
                   timeout:0
                  callback:nil
                   context:nil
                   options:options];
-    require_noerr(ret, exit);
+    __Require_noErr(ret, exit);
     
     elementRef = IOHIDValueGetElement(value);
     element = [[HIDLibElement alloc] initWithElementRef:elementRef];
@@ -259,7 +260,7 @@ static IOReturn _setElementValue(void *iunknown,
                                                       elementRef,
                                                       eventStruct);
     
-    require(elementRef && value, exit);
+    __Require(elementRef && value, exit);
     
     ret = [super setValue:elementRef
                     value:value
@@ -581,7 +582,7 @@ static IOReturn _setInterruptReportHandlerCallback(void *iunknown,
         .setInterruptReportHandlerCallback = _setInterruptReportHandlerCallback
     };
     
-    _notifyPort = IONotificationPortCreate(kIOMasterPortDefault);
+    _notifyPort = IONotificationPortCreate(kIOMainPortDefault);
     IONotificationPortSetDispatchQueue(_notifyPort, dispatch_get_main_queue());
     
     return self;

@@ -48,7 +48,7 @@ static void printDescriptor(void *descriptor,
         return;
     }
 
-    char *str = reinterpret_cast<char*>(IOMalloc(descLen));
+    char *str = reinterpret_cast<char*>(IOMallocData(descLen));
     if (str) {
         char *target = str;
         for (unsigned int i = 0; i < length; i++) {
@@ -56,7 +56,7 @@ static void printDescriptor(void *descriptor,
             target += snprintf(target, descLen-i*2, "%02x", byte);
         }
         DescriptorLog("Descriptor: %s", str);
-        IOFree(str, descLen);
+        IOFreeData(str, descLen);
     } else {
         HIDLogError("[ElementContainer] Unable to print descriptor. Memory allocation failed.\n");
     }
@@ -70,22 +70,20 @@ bool IOHIDElementContainer::init(void *descriptor,
     IOReturn ret = kIOReturnError;
     bool result = false;
     
-    require(super::init(), exit);
+    __Require(super::init(), exit);
     
-    _reserved = IONew(ExpansionData, 1);
-    require(_reserved, exit);
-    
-    bzero(_reserved, sizeof(ExpansionData));
-    
+    _reserved = IOMallocType(ExpansionData);
+    __Require(_reserved, exit);
+
     status = HIDOpenReportDescriptor(descriptor, length, &parseData, 0);
-    require_noerr_action(status, exit, {
+    __Require_noErr_Action(status, exit, {
         // This usually indicates a malformed descriptor was passed in.
         DescriptorLog("Failed to open report descriptor: 0x%x", (unsigned int)status);
         printDescriptor(descriptor, length);
     });
     
     ret = createElementHierarchy(parseData);
-    require_noerr_action(ret, exit, {
+    __Require_noErr_Action(ret, exit, {
         DescriptorLog("Failed to create element hierarchy: 0x%x", ret);
     });
     
@@ -94,10 +92,10 @@ bool IOHIDElementContainer::init(void *descriptor,
     HIDCloseReportDescriptor(parseData);
     
     _flattenedElements = createFlattenedElements((IOHIDElement *)_elements->getObject(0));
-    require(_flattenedElements, exit);
+    __Require(_flattenedElements, exit);
     
     _flattenedCollections = createFlattenedCollections((IOHIDElement *)_elements->getObject(0));
-    require(_flattenedCollections, exit);
+    __Require(_flattenedCollections, exit);
     
     result = true;
     
@@ -127,7 +125,7 @@ void IOHIDElementContainer::free()
     OSSafeReleaseNULL(_elementValuesDescriptor);
     
     if (_reserved) {
-        IODelete(_reserved, ExpansionData, 1);
+        IOFreeType(_reserved, ExpansionData);
     }
     
     super::free();
@@ -142,7 +140,7 @@ IOReturn IOHIDElementContainer::createElementHierarchy(HIDPreparsedDataRef parse
     
     // Get a summary of device capabilities.
     status = HIDGetCapabilities(parseData, &caps);
-    require_noerr_action(status, exit, {
+    __Require_noErr_Action(status, exit, {
         DescriptorLog("createElementHierarchy HIDGetCapabilities failed: 0x%x", (unsigned int)status);
     });
     
@@ -158,7 +156,7 @@ IOReturn IOHIDElementContainer::createElementHierarchy(HIDPreparsedDataRef parse
                                       caps.numberFeatureButtonCaps +
                                       caps.numberFeatureValueCaps +
                                       10);
-    require(_elements, exit);
+    __Require(_elements, exit);
     
     _elements->setCapacityIncrement(10);
     
@@ -166,7 +164,7 @@ IOReturn IOHIDElementContainer::createElementHierarchy(HIDPreparsedDataRef parse
     result = createCollectionElements(parseData,
                                       _elements,
                                       caps.numberCollectionNodes);
-    require_action(result, exit, {
+    __Require_Action(result, exit, {
         DescriptorLog("createElementHierarchy createCollectionElements failed");
     });
     
@@ -184,7 +182,7 @@ IOReturn IOHIDElementContainer::createElementHierarchy(HIDPreparsedDataRef parse
                                   kHIDInputReport,
                                   kIOHIDElementTypeInput_Button,
                                   caps.numberInputButtonCaps);
-    require_action(result, exit, {
+    __Require_Action(result, exit, {
         DescriptorLog("createElementHierarchy createButtonElements (input) failed");
     });
     
@@ -194,7 +192,7 @@ IOReturn IOHIDElementContainer::createElementHierarchy(HIDPreparsedDataRef parse
                                   kHIDOutputReport,
                                   kIOHIDElementTypeOutput,
                                   caps.numberOutputButtonCaps);
-    require_action(result, exit, {
+    __Require_Action(result, exit, {
         DescriptorLog("createElementHierarchy createButtonElements (output) failed");
     });
     
@@ -204,7 +202,7 @@ IOReturn IOHIDElementContainer::createElementHierarchy(HIDPreparsedDataRef parse
                                   kHIDFeatureReport,
                                   kIOHIDElementTypeFeature,
                                   caps.numberFeatureButtonCaps);
-    require_action(result, exit, {
+    __Require_Action(result, exit, {
         DescriptorLog("createElementHierarchy createButtonElements (feature) failed");
     });
     
@@ -214,7 +212,7 @@ IOReturn IOHIDElementContainer::createElementHierarchy(HIDPreparsedDataRef parse
                                  kHIDInputReport,
                                  kIOHIDElementTypeInput_Misc,
                                  caps.numberInputValueCaps);
-    require_action(result, exit, {
+    __Require_Action(result, exit, {
         DescriptorLog("createElementHierarchy createValueElements (input) failed");
     });
     
@@ -224,7 +222,7 @@ IOReturn IOHIDElementContainer::createElementHierarchy(HIDPreparsedDataRef parse
                                  kHIDOutputReport,
                                  kIOHIDElementTypeOutput,
                                  caps.numberOutputValueCaps);
-    require_action(result, exit, {
+    __Require_Action(result, exit, {
         DescriptorLog("createElementHierarchy createValueElements (output) failed");
     });
     
@@ -234,18 +232,18 @@ IOReturn IOHIDElementContainer::createElementHierarchy(HIDPreparsedDataRef parse
                                  kHIDFeatureReport,
                                  kIOHIDElementTypeFeature,
                                  caps.numberFeatureValueCaps);
-    require_action(result, exit, {
+    __Require_Action(result, exit, {
         DescriptorLog("createElementHierarchy createValueElements (feature) failed");
     });
     
     result = createReportHandlerElements(parseData);
-    require_action(result, exit, {
+    __Require_Action(result, exit, {
         DescriptorLog("createElementHierarchy createReportHandlerElements failed");
     });
     
     // Create a memory to store current element values.
     _elementValuesDescriptor = createElementValuesMemory();
-    require_action(_elementValuesDescriptor, exit, {
+    __Require_Action(_elementValuesDescriptor, exit, {
         DescriptorLog("createElementHierarchy createElementValuesMemory failed");
     });
     
@@ -260,13 +258,13 @@ OSArray *IOHIDElementContainer::createFlattenedElements(IOHIDElement *collection
     OSArray *result = NULL;
     OSArray *elements = NULL;
     
-    require(collection, exit);
+    __Require(collection, exit);
     
     elements = collection->getChildElements();
-    require(elements, exit);
+    __Require(elements, exit);
     
     result = OSArray::withCapacity(elements->getCount());
-    require(result, exit);
+    __Require(result, exit);
     
     for (unsigned int i = 0; i < elements->getCount(); i++) {
         OSArray *subElements = NULL;
@@ -296,13 +294,13 @@ OSArray *IOHIDElementContainer::createFlattenedCollections(IOHIDElement *root)
     OSArray *result = NULL;
     OSArray *elements = NULL;
     
-    require(root, exit);
+    __Require(root, exit);
     
     elements = root->getChildElements();
-    require(elements, exit);
+    __Require(elements, exit);
     
     result = OSArray::withCapacity(elements->getCount());
-    require(result, exit);
+    __Require(result, exit);
     
     for (unsigned int i = 0; i < elements->getCount(); i++) {
         OSArray *subContainer = NULL;
@@ -345,15 +343,14 @@ bool IOHIDElementContainer::createCollectionElements(HIDPreparsedDataRef parseDa
     UInt32 count = maxCount;
     bool result = false;
     UInt32 index;
-    UInt32 allocSize = 0;
-    
-    require(!os_mul_overflow(maxCount, sizeof(HIDButtonCapabilities), &allocSize), exit);
-    
-    collections = (HIDCollectionExtendedNodePtr)IOMalloc(allocSize);
-    require(collections, exit);
+
+    __Require(!os_mul_overflow(maxCount, sizeof(HIDCollectionExtendedNode), &index), exit);
+
+    collections = (HIDCollectionExtendedNodePtr)IONewData(HIDCollectionExtendedNode, maxCount);
+    __Require(collections, exit);
     
     status = HIDGetCollectionExtendedNodes(collections, &count, parseData);
-    require_noerr(status, exit);
+    __Require_noErr(status, exit);
     
     // Create an IOHIDElementPrivate for each collection.
     for (index = 0; index < count; index++) {
@@ -362,7 +359,7 @@ bool IOHIDElementContainer::createCollectionElements(HIDPreparsedDataRef parseDa
         element = IOHIDElementPrivate::collectionElement(this,
                                                          kIOHIDElementTypeCollection,
                                                          &collections[index]);
-        require(element, exit);
+        __Require(element, exit);
         
         element->release();
     }
@@ -377,14 +374,14 @@ bool IOHIDElementContainer::createCollectionElements(HIDPreparsedDataRef parseDa
         child = OSDynamicCast(IOHIDElementPrivate, array->getObject(index));
         parent = OSDynamicCast(IOHIDElementPrivate, array->getObject(parentIdx));
         
-        require(parent && parent->addChildElement(child), exit);
+        __Require(parent && parent->addChildElement(child), exit);
     }
     
     result = true;
     
 exit:
     if (collections) {
-        IOFree(collections, allocSize);
+        IODeleteData(collections, HIDCollectionExtendedNode, maxCount);
     }
     
     return result;
@@ -418,19 +415,18 @@ bool IOHIDElementContainer::createButtonElements(HIDPreparsedDataRef parseData,
 {
     OSStatus status;
     HIDButtonCapabilitiesPtr buttons = NULL;
-    UInt32 count = maxCount;
+    UInt32 count;
     bool result = false;
-    UInt32 allocSize = 0;
-    
-    require_action(maxCount, exit, result = true);
-    
-    require(!os_mul_overflow(maxCount, sizeof(HIDButtonCapabilities), &allocSize), exit);
-    
-    buttons = (HIDButtonCapabilitiesPtr)IOMalloc(allocSize);
-    require(buttons, exit);
+
+    __Require(!os_mul_overflow(maxCount, sizeof(HIDButtonCapabilities), &count), exit);
+
+    __Require_Action(count = maxCount, exit, result = true);
+
+    buttons = (HIDButtonCapabilitiesPtr)IONewData(HIDButtonCapabilities, maxCount);
+    __Require(buttons, exit);
     
     status = HIDGetButtonCapabilities(hidReportType, buttons, &count, parseData);
-    require_noerr(status, exit);
+    __Require_noErr(status, exit);
     
     for (UInt32 i = 0; i < count; i++) {
         IOHIDElementPrivate *element = NULL;
@@ -443,7 +439,7 @@ bool IOHIDElementContainer::createButtonElements(HIDPreparsedDataRef parseData,
                                                      elementType,
                                                      &buttons[i],
                                                      parent);
-        require(element, exit);
+        __Require(element, exit);
         element->release();
     }
     
@@ -451,7 +447,7 @@ bool IOHIDElementContainer::createButtonElements(HIDPreparsedDataRef parseData,
     
 exit:
     if (buttons) {
-        IOFree(buttons, allocSize);
+        IODeleteData(buttons, HIDButtonCapabilities, maxCount);
     }
     
     return result;
@@ -465,19 +461,18 @@ bool IOHIDElementContainer::createValueElements(HIDPreparsedDataRef parseData,
 {
     OSStatus status;
     HIDValueCapabilitiesPtr values = NULL;
-    UInt32 count = maxCount;
+    UInt32 count;
     bool result = false;
-    UInt32 allocSize = 0;
-    
-    require_action(maxCount, exit, result = true);
-    
-    require(!os_mul_overflow(maxCount, sizeof(HIDValueCapabilities), &allocSize), exit);
-    
-    values = (HIDValueCapabilitiesPtr)IOMalloc(allocSize);
-    require(values, exit);
+
+    __Require(!os_mul_overflow(maxCount, sizeof(HIDValueCapabilities), &count), exit);
+
+    __Require_Action(count = maxCount, exit, result = true);
+        
+    values = (HIDValueCapabilitiesPtr)IONewData(HIDValueCapabilities, maxCount);
+    __Require(values, exit);
     
     status = HIDGetValueCapabilities(hidReportType, values, &count, parseData);
-    require_noerr(status, exit);
+    __Require_noErr(status, exit);
     
     for (UInt32 i = 0; i < count; i++) {
         IOHIDElementPrivate *element = NULL;
@@ -490,7 +485,7 @@ bool IOHIDElementContainer::createValueElements(HIDPreparsedDataRef parseData,
                                                     elementType,
                                                     &values[i],
                                                     parent);
-        require(element, exit);
+        __Require(element, exit);
         element->release();
     }
     
@@ -498,7 +493,7 @@ bool IOHIDElementContainer::createValueElements(HIDPreparsedDataRef parseData,
     
 exit:
     if (values) {
-        IOFree(values, allocSize);
+        IODeleteData(values, HIDValueCapabilities, maxCount);
     }
     
     return result;
@@ -511,7 +506,7 @@ bool IOHIDElementContainer::createReportHandlerElements(HIDPreparsedDataRef pars
     bool result = false;
     
     _inputReportElements = OSArray::withCapacity(data->reportCount);
-    require(_inputReportElements, exit);
+    __Require(_inputReportElements, exit);
     
     for (UInt32 i = 0; i < data->reportCount; i++, report++)
     {
@@ -544,7 +539,7 @@ bool IOHIDElementContainer::registerElement(IOHIDElementPrivate *element,
     bool result = false;
     
     // Add the element to the elements array.
-    require(_elements->setObject(index, element), exit);
+    __Require(_elements->setObject(index, element), exit);
     
     // If the element can contribute to an Input, Output, or Feature
     // report, then add it to the chain of report handlers.
@@ -602,7 +597,7 @@ IOBufferMemoryDescriptor *IOHIDElementContainer::createElementValuesMemory()
             while (element) {
                 UInt32 remaining = (UInt32)ULONG_MAX - capacity;
                 
-                require(element->getElementValueSize() <= remaining, exit);
+                __Require(element->getElementValueSize() <= remaining, exit);
                 
                 capacity += element->getElementValueSize();
                 element = element->getNextReportHandler();
@@ -614,7 +609,7 @@ IOBufferMemoryDescriptor *IOHIDElementContainer::createElementValuesMemory()
     
     descriptor = IOBufferMemoryDescriptor::withOptions(kIOMemoryUnshared,
                                                        capacity);
-    require(descriptor, exit);
+    __Require(descriptor, exit);
     
     // Now assign the update memory area for each report element.
     beginning = buffer = (UInt8 *)descriptor->getBytesNoCopy();
@@ -672,7 +667,7 @@ void IOHIDElementContainer::setReportSize(UInt8 reportID,
                                           UInt32 numberOfBits)
 {
     IOHIDElementPrivate *element = NULL;
-    UInt8 variableReportSizeInfo = 0;
+    UInt32 variableReportSizeInfo = 0;
     
     if (reportType == kIOHIDReportTypeInput ||
         reportType == kIOHIDReportTypeFeature) {
@@ -740,7 +735,8 @@ void IOHIDElementContainer::createReport(IOHIDReportType reportType,
 {
     IOHIDElementPrivate *element = NULL;
     UInt8 *reportData = NULL;
-    UInt32 reportLength = 0;
+    UInt32 bufferLength = (UInt32)report->getLength();
+    UInt32 reportLength = bufferLength;
     
     // Start at the head element and iterate through
     element = GetHeadElement(GetReportHandlerSlot(reportID), reportType);
@@ -750,11 +746,11 @@ void IOHIDElementContainer::createReport(IOHIDReportType reportType,
     while (element) {
         element->createReport(reportID, reportData, &reportLength, &element);
         
-        // If the reportLength was set, then this is
+        // If the reportLength changed, then this is
         // the head element for this report
-        if (reportLength) {
+        if (reportLength != bufferLength) {
             report->setLength(reportLength);
-            reportLength = 0;
+            bufferLength = reportLength;
         }
     }
 }
@@ -765,14 +761,15 @@ bool IOHIDElementContainer::processReport(IOHIDReportType reportType,
                                           UInt32 reportLength,
                                           AbsoluteTime timestamp,
                                           bool *shouldTickle,
-                                          IOOptionBits options)
+                                          IOOptionBits options,
+                                          IOReturn *error)
 {
     bool changed = false;
     IOHIDElementPrivate *element = NULL;
     
     // Get the first element in the report handler chain.
     element = GetHeadElement(GetReportHandlerSlot(reportID), reportType);
-
+    
     while (element) {
         if (shouldTickle) {
             *shouldTickle |= element->shouldTickleActivity();
@@ -783,7 +780,8 @@ bool IOHIDElementContainer::processReport(IOHIDReportType reportType,
                                           (UInt32)reportLength << 3,
                                           &timestamp,
                                           &element,
-                                          options);
+                                          options,
+                                          error);
     }
     
     return changed;

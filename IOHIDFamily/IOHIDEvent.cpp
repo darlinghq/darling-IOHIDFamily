@@ -58,8 +58,8 @@ bool IOHIDEvent::initWithCapacity(IOByteCount capacity)
 
     if (_data && (!capacity || _capacity < capacity) ) {
         // clean out old data's storage if it isn't big enough
-        IOFree(_data, _capacity);
-        _data = 0;
+        IOFreeData(_data, _capacity);
+        _data = NULL;
     }
 
     _capacity = capacity;
@@ -67,10 +67,9 @@ bool IOHIDEvent::initWithCapacity(IOByteCount capacity)
     if ( !_capacity )
         return false;
 
-    if ( !_data && !(_data = (IOHIDEventData *) IOMalloc(_capacity)))
+    if ( !_data && !(_data = (IOHIDEventData *) IOMallocZeroData(_capacity)))
         return false;
 
-    bzero(_data, _capacity);
     _data->size = (uint32_t)_capacity;
     _children = NULL;
     (void)_parent;
@@ -99,7 +98,7 @@ bool IOHIDEvent::initWithType(IOHIDEventType type, IOByteCount additionalCapacit
 //==============================================================================
 // IOHIDEvent::initWithTypeTimeStamp
 //==============================================================================
-bool IOHIDEvent::initWithTypeTimeStamp(IOHIDEventType type, AbsoluteTime timeStamp, IOOptionBits options, IOByteCount additionalCapacity)
+bool IOHIDEvent::initWithTypeTimeStamp(IOHIDEventType type, UInt64 timeStamp, IOOptionBits options, IOByteCount additionalCapacity)
 {
     if ( !initWithType(type, additionalCapacity))
         return false;
@@ -118,7 +117,7 @@ bool IOHIDEvent::initWithTypeTimeStamp(IOHIDEventType type, AbsoluteTime timeSta
 void IOHIDEvent::free()
 {
     if (_capacity != EXTERNAL && _data && _capacity) {
-        IOFree(_data, _capacity);
+        IOFreeData(_data, _capacity);
         _data = NULL;
         _capacity = 0;
     }
@@ -136,7 +135,13 @@ void IOHIDEvent::free()
 //==============================================================================
 AbsoluteTime IOHIDEvent::getTimeStamp()
 {
+#if KERNEL
+    return _options & kIOHIDEventOptionContinuousTime ? continuoustime_to_absolutetime(_timeStamp) : _timeStamp;
+#else
+    // TODO: The build is failing for IOHIDFamily_test, the conversion API is not available in user space.
+    // TODO: Is building for user space just for the TestHIDIOHIDEventSerialization unit test? If so, leave this. If not, fix this to be correct.
     return _timeStamp;
+#endif
 }
 
 //==============================================================================
@@ -145,6 +150,37 @@ AbsoluteTime IOHIDEvent::getTimeStamp()
 void IOHIDEvent::setTimeStamp( AbsoluteTime timeStamp )
 {
     _timeStamp = timeStamp;
+    _options &= ~kIOHIDEventOptionContinuousTime;
+}
+
+//==============================================================================
+// IOHIDEvent::getTimeStampOfType
+//==============================================================================
+UInt64 IOHIDEvent::getTimeStampOfType( IOHIDEventTimestampType type )
+{
+    UInt64 time = _timeStamp;
+#if KERNEL
+    if (type == kIOHIDEventTimestampTypeAbsolute) {
+        time = _options & kIOHIDEventOptionContinuousTime ? continuoustime_to_absolutetime(_timeStamp) : _timeStamp;
+    } else if (type == kIOHIDEventTimestampTypeContinuous) {
+        time = _options & kIOHIDEventOptionContinuousTime ? _timeStamp : absolutetime_to_continuoustime(_timeStamp);
+    }
+#endif
+    return time;
+}
+
+//==============================================================================
+// IOHIDEvent::setTimeStampOfType
+//==============================================================================
+void IOHIDEvent::setTimeStampOfType( UInt64                  timeStamp,
+                                     IOHIDEventTimestampType type)
+{
+    _timeStamp = timeStamp;
+    if (type == kIOHIDEventTimestampTypeAbsolute) {
+        _options &= ~kIOHIDEventOptionContinuousTime;
+    } else if (type == kIOHIDEventTimestampTypeContinuous) {
+        _options |= kIOHIDEventOptionContinuousTime;
+    }
 }
 
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
@@ -166,9 +202,33 @@ IOHIDEvent * IOHIDEvent::withType(      IOHIDEventType          type,
 }
 
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+// IOHIDEvent::collectionEvent
+//++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+IOHIDEvent * IOHIDEvent::collectionEvent(UInt64          timestamp,
+                                         UInt32          usagePage,
+                                         UInt32          usage,
+                                         bool            ungroupForLegacy,
+                                         IOOptionBits    options)
+{
+    IOHIDEvent * me = new IOHIDEvent;
+
+    if (me && !me->initWithTypeTimeStamp(kIOHIDEventTypeCollection, timestamp, options)) {
+        me->release();
+        return nullptr;
+    }
+
+    IOHIDCollectionEventData * collection = (IOHIDCollectionEventData *)me->_data;
+    collection->usagePage = usagePage,
+    collection->usage = usage;
+    collection->ungroupForLegacy = ungroupForLegacy;
+
+    return me;
+}
+
+//++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 // IOHIDEvent::keyboardEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
-IOHIDEvent * IOHIDEvent::keyboardEvent( AbsoluteTime            timeStamp,
+IOHIDEvent * IOHIDEvent::keyboardEvent( UInt64                  timeStamp,
                                         UInt32                  usagePage,
                                         UInt32                  usage,
                                         Boolean                 down,
@@ -194,7 +254,7 @@ IOHIDEvent * IOHIDEvent::keyboardEvent( AbsoluteTime            timeStamp,
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 // IOHIDEvent::keyboardEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
-IOHIDEvent * IOHIDEvent::keyboardEvent( AbsoluteTime            timeStamp,
+IOHIDEvent * IOHIDEvent::keyboardEvent( UInt64                  timeStamp,
                                         UInt32                  usagePage,
                                         UInt32                  usage,
                                         Boolean                 down,
@@ -221,15 +281,15 @@ IOHIDEvent * IOHIDEvent::keyboardEvent( AbsoluteTime            timeStamp,
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 // IOHIDEvent::unicodeEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
-IOHIDEvent * IOHIDEvent::unicodeEvent(AbsoluteTime timeStamp, UInt8 * payload, UInt32 length, IOHIDUnicodeEncodingType encoding, IOFixed quality, IOOptionBits options)
+IOHIDEvent * IOHIDEvent::unicodeEvent(UInt64 timeStamp, UInt8 * payload, UInt32 length, IOHIDUnicodeEncodingType encoding, IOFixed quality, IOOptionBits options)
 {
     IOHIDEvent *            event   = new IOHIDEvent;
     IOHIDEvent *            result  = NULL;
     IOHIDUnicodeEventData * data    = NULL;
     
-    require(payload && length, exit);
-    require(event, exit);
-    require(event->initWithTypeTimeStamp(kIOHIDEventTypeUnicode, timeStamp, options|kIOHIDEventOptionIsAbsolute, length), exit);
+    __Require(payload && length, exit);
+    __Require(event, exit);
+    __Require(event->initWithTypeTimeStamp(kIOHIDEventTypeUnicode, timeStamp, options|kIOHIDEventOptionIsAbsolute, length), exit);
     
     data = (IOHIDUnicodeEventData *)event->_data;
     
@@ -252,7 +312,7 @@ exit:
 // IOHIDEvent::_axisEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 IOHIDEvent * IOHIDEvent::_axisEvent(    IOHIDEventType          type,
-                                        AbsoluteTime            timeStamp,
+                                        UInt64                  timeStamp,
                                         IOFixed                 x,
                                         IOFixed                 y,
                                         IOFixed                 z,
@@ -277,7 +337,7 @@ IOHIDEvent * IOHIDEvent::_axisEvent(    IOHIDEventType          type,
 // IOHIDEvent::_motionEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 IOHIDEvent * IOHIDEvent::_motionEvent ( IOHIDEventType          type,
-                                        AbsoluteTime            timeStamp,
+                                        UInt64                  timeStamp,
                                         IOFixed                 x,
                                         IOFixed                 y,
                                         IOFixed                 z,
@@ -311,25 +371,33 @@ IOHIDEvent * IOHIDEvent::_motionEvent ( IOHIDEventType          type,
 // IOHIDEvent::translationEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 IOHIDEvent * IOHIDEvent::translationEvent(
-                                        AbsoluteTime            timeStamp,
+                                        UInt64                  timeStamp,
                                         IOFixed                 x,
                                         IOFixed                 y,
                                         IOFixed                 z,
                                         IOOptionBits            options)
 {
-    return IOHIDEvent::_axisEvent(      kIOHIDEventTypeTranslation,
-                                        timeStamp,
-                                        x,
-                                        y,
-                                        z,
-                                        options);
+    IOHIDEvent *me = new IOHIDEvent;
+
+    if (me && !me->initWithTypeTimeStamp(kIOHIDEventTypeTranslation, timeStamp, options)) {
+        me->release();
+        return 0;
+    }
+
+    IOHIDTranslationEventData * event = (IOHIDTranslationEventData *)me->_data;
+
+    event->position.x = CAST_FIXED_TO_DOUBLE(x);
+    event->position.y = CAST_FIXED_TO_DOUBLE(y);
+    event->position.z = CAST_FIXED_TO_DOUBLE(z);
+    
+    return me;
 }
 
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 // IOHIDEvent::scrollEvet
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 IOHIDEvent * IOHIDEvent::scrollEventWithFixed(
-                                        AbsoluteTime            timeStamp,
+                                        UInt64                  timeStamp,
                                         IOFixed                 x,
                                         IOFixed                 y,
                                         IOFixed                 z,
@@ -347,7 +415,7 @@ IOHIDEvent * IOHIDEvent::scrollEventWithFixed(
 // IOHIDEvent::scrollEvet
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 IOHIDEvent * IOHIDEvent::scrollEvent(
-                                        AbsoluteTime            timeStamp,
+                                        UInt64                  timeStamp,
                                         SInt32                  x,
                                         SInt32                  y,
                                         SInt32                  z,
@@ -365,7 +433,7 @@ IOHIDEvent * IOHIDEvent::scrollEvent(
 // IOHIDEvent::zoomEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 IOHIDEvent * IOHIDEvent::zoomEvent(
-                                        AbsoluteTime            timeStamp,
+                                        UInt64                  timeStamp,
                                         IOFixed                 x,
                                         IOFixed                 y,
                                         IOFixed                 z,
@@ -384,7 +452,7 @@ IOHIDEvent * IOHIDEvent::zoomEvent(
 // IOHIDEvent::accelerometerEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 IOHIDEvent * IOHIDEvent::accelerometerEvent(
-                                    AbsoluteTime            timeStamp,
+                                    UInt64                  timeStamp,
                                     IOFixed                 x,
                                     IOFixed                 y,
                                     IOFixed                 z,
@@ -408,7 +476,7 @@ IOHIDEvent * IOHIDEvent::accelerometerEvent(
 // IOHIDEvent::gyroEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 IOHIDEvent * IOHIDEvent::gyroEvent(
-                                    AbsoluteTime            timeStamp,
+                                    UInt64                  timeStamp,
                                     IOFixed                 x,
                                     IOFixed                 y,
                                     IOFixed                 z,
@@ -432,7 +500,7 @@ IOHIDEvent * IOHIDEvent::gyroEvent(
 // IOHIDEvent::compassEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 IOHIDEvent * IOHIDEvent::compassEvent(
-                                   AbsoluteTime             timeStamp,
+                                   UInt64                   timeStamp,
                                    IOFixed                  x,
                                    IOFixed                  y,
                                    IOFixed                  z,
@@ -456,7 +524,7 @@ IOHIDEvent * IOHIDEvent::compassEvent(
 // IOHIDEvent::ambientLightSensorEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 IOHIDEvent * IOHIDEvent::ambientLightSensorEvent(
-                                        AbsoluteTime            timeStamp,
+                                        UInt64                  timeStamp,
                                         UInt32                  level,
                                         UInt32                  channel0,
                                         UInt32                  channel1,
@@ -485,7 +553,7 @@ IOHIDEvent * IOHIDEvent::ambientLightSensorEvent(
 // IOHIDEvent::ambientLightSensorEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 IOHIDEvent * IOHIDEvent::ambientLightSensorEvent(
-                                        AbsoluteTime            timeStamp,
+                                        UInt64                  timeStamp,
                                         UInt32                  level,
                                         IOHIDEventColorSpace    colorSpace,
                                         IOHIDDouble             colorComponent0,
@@ -513,7 +581,7 @@ IOHIDEvent * IOHIDEvent::ambientLightSensorEvent(
 // IOHIDEvent::proximityEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 IOHIDEvent * IOHIDEvent::proximityEvent (
-                                        AbsoluteTime				timeStamp,
+                                        UInt64      				timeStamp,
                                         IOHIDProximityDetectionMask	mask,
 										UInt32						level,
                                         IOOptionBits				options)
@@ -527,18 +595,42 @@ IOHIDEvent * IOHIDEvent::proximityEvent (
 
     IOHIDProximityEventData * event = (IOHIDProximityEventData *)me->_data;
     event->detectionMask	= mask;
-	event->level			= level;
+    event->proximityType    = kIOHIDProximityProximityTypeLevel;
+    event->proximity.level  = level;
 
     return me;
 }
 
+//++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+// IOHIDEvent::proximityEvent
+//++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+IOHIDEvent * IOHIDEvent::proximityEventWithProbability(
+                                            UInt64                      timeStamp,
+                                            IOHIDProximityDetectionMask mask,
+                                            UInt32                      probability,
+                                            IOOptionBits                options)
+{
+    IOHIDEvent *me = new IOHIDEvent;
+
+    if (me && !me->initWithTypeTimeStamp(kIOHIDEventTypeProximity, timeStamp, options)) {
+        me->release();
+        return 0;
+    }
+
+    IOHIDProximityEventData * event = (IOHIDProximityEventData *)me->_data;
+    event->detectionMask    = mask;
+    event->proximityType    = kIOHIDProximityProximityTypeProbability;
+    event->proximity.probability  = probability;
+
+    return me;
+}
 
 
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 // IOHIDEvent::temperatureEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 IOHIDEvent * IOHIDEvent::temperatureEvent(
-                                        AbsoluteTime            timeStamp,
+                                        UInt64                  timeStamp,
                                         IOFixed                 temperature,
                                         IOOptionBits            options)
 {
@@ -559,7 +651,7 @@ IOHIDEvent * IOHIDEvent::temperatureEvent(
 // IOHIDEvent::buttonEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 IOHIDEvent * IOHIDEvent::buttonEvent(
-                                        AbsoluteTime            timeStamp,
+                                        UInt64                  timeStamp,
                                         UInt32                  mask,
                                         UInt8                   number,
                                         bool                    state,
@@ -568,12 +660,12 @@ IOHIDEvent * IOHIDEvent::buttonEvent(
     IOHIDEvent *            event   = new IOHIDEvent;
     IOHIDButtonEventData *  data    = NULL;
     
-    require(event, exit);
+    __Require(event, exit);
     
-    require(event->initWithTypeTimeStamp(kIOHIDEventTypeButton, timeStamp, options | kIOHIDEventOptionIsAbsolute), exit);
+    __Require(event->initWithTypeTimeStamp(kIOHIDEventTypeButton, timeStamp, options | kIOHIDEventOptionIsAbsolute), exit);
     
     data = (IOHIDButtonEventData *)event->_data;
-    require(data, exit);
+    __Require(data, exit);
         
     data->mask          = mask;
     data->number        = number;
@@ -595,7 +687,7 @@ exit:
 // IOHIDEvent::buttonEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 IOHIDEvent * IOHIDEvent::buttonEvent(
-                                        AbsoluteTime            timeStamp,
+                                        UInt64                  timeStamp,
                                         UInt32                  mask,
                                         UInt8                   number,
                                         IOFixed                 pressure,
@@ -606,10 +698,10 @@ IOHIDEvent * IOHIDEvent::buttonEvent(
     bool                    state   = (pressure>>16) & 0x1;
 
     event = buttonEvent(timeStamp, mask, number, state, options);
-    require(event, exit);
+    __Require(event, exit);
     
     data = (IOHIDButtonEventData *)event->_data;
-    require(data, exit);
+    __Require(data, exit);
     
     data->pressure = pressure;
 
@@ -621,7 +713,7 @@ exit:
 // IOHIDEvent::relativePointerEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 IOHIDEvent * IOHIDEvent::absolutePointerEvent(
-                                              AbsoluteTime            timeStamp,
+                                              UInt64                  timeStamp,
                                               IOFixed                 x,
                                               IOFixed                 y,
                                               IOFixed                 z,
@@ -634,16 +726,16 @@ IOHIDEvent * IOHIDEvent::absolutePointerEvent(
     UInt32                  index, delta;
     
     event = new IOHIDEvent;
-    require(event, exit);
+    __Require(event, exit);
     
-    require(event->initWithTypeTimeStamp(kIOHIDEventTypePointer, timeStamp, options | kIOHIDEventOptionIsAbsolute), exit);
+    __Require(event->initWithTypeTimeStamp(kIOHIDEventTypePointer, timeStamp, options | kIOHIDEventOptionIsAbsolute), exit);
     
     data = (IOHIDPointerEventData *)event->_data;
-    require(data, exit);
+    __Require(data, exit);
     
-    data->position.x = x;
-    data->position.y = y;
-    data->position.z = z;
+    data->position.x = CAST_FIXED_TO_DOUBLE(x);
+    data->position.y = CAST_FIXED_TO_DOUBLE(y);
+    data->position.z = CAST_FIXED_TO_DOUBLE(z);
     data->button.mask = buttonState;
     
     
@@ -678,7 +770,7 @@ exit:
 // IOHIDEvent::relativePointerEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 IOHIDEvent * IOHIDEvent::relativePointerEventWithFixed(
-                                        AbsoluteTime            timeStamp,
+                                        UInt64                  timeStamp,
                                         IOFixed                 x,
                                         IOFixed                 y,
                                         IOFixed                 z,
@@ -693,16 +785,16 @@ IOHIDEvent * IOHIDEvent::relativePointerEventWithFixed(
     UInt32                  index, delta;
     
     event = new IOHIDEvent;
-    require(event, exit);
+    __Require(event, exit);
 
-    require(event->initWithTypeTimeStamp(kIOHIDEventTypePointer, timeStamp, options), exit);
+    __Require(event->initWithTypeTimeStamp(kIOHIDEventTypePointer, timeStamp, options), exit);
 
     data = (IOHIDPointerEventData *)event->_data;
-    require(data, exit);
+    __Require(data, exit);
 
-    data->position.x = x;
-    data->position.y = y;
-    data->position.z = z;
+    data->position.x = CAST_FIXED_TO_DOUBLE(x);
+    data->position.y = CAST_FIXED_TO_DOUBLE(y);
+    data->position.z = CAST_FIXED_TO_DOUBLE(z);
     data->button.mask = buttonState;
     
     
@@ -736,7 +828,7 @@ exit:
 // IOHIDEvent::relativePointerEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 IOHIDEvent * IOHIDEvent::relativePointerEvent(
-                                        AbsoluteTime            timeStamp,
+                                        UInt64                  timeStamp,
                                         SInt32                  x,
                                         SInt32                  y,
                                         SInt32                  z,
@@ -751,7 +843,7 @@ IOHIDEvent * IOHIDEvent::relativePointerEvent(
 // IOHIDEvent::multiAxisPointerEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 IOHIDEvent * IOHIDEvent::multiAxisPointerEvent(
-                                        AbsoluteTime            timeStamp,
+                                        UInt64                  timeStamp,
                                         IOFixed                 x,
                                         IOFixed                 y,
                                         IOFixed                 z,
@@ -767,12 +859,12 @@ IOHIDEvent * IOHIDEvent::multiAxisPointerEvent(
     UInt32                              index, delta;
     
     event = new IOHIDEvent;
-    require(event, exit);
+    __Require(event, exit);
     
-    require(event->initWithTypeTimeStamp(kIOHIDEventTypeMultiAxisPointer, timeStamp, options | kIOHIDEventOptionIsAbsolute | kIOHIDEventOptionIsCenterOrigin), exit);
+    __Require(event->initWithTypeTimeStamp(kIOHIDEventTypeMultiAxisPointer, timeStamp, options | kIOHIDEventOptionIsAbsolute | kIOHIDEventOptionIsCenterOrigin), exit);
     
     data = (IOHIDMultiAxisPointerEventData *)event->_data;
-    require(data, exit);
+    __Require(data, exit);
 
     data->position.x    = x;
     data->position.y    = y;
@@ -812,7 +904,7 @@ exit:
 // IOHIDEvent::digitizerEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 IOHIDEvent * IOHIDEvent::digitizerEvent(
-                                        AbsoluteTime                    timeStamp,
+                                        UInt64                          timeStamp,
                                         UInt32                          transducerID,
                                         IOHIDDigitizerTransducerType    type,
                                         bool                            inRange,
@@ -842,29 +934,28 @@ IOHIDEvent * IOHIDEvent::digitizerEvent(
     event->transducerIndex  = transducerID; // Multitouch uses this as a path ID
     event->transducerType   = type;
     event->buttonMask       = buttonState;
-    event->position.x       = x;
-    event->position.y       = y;
-    event->position.z       = z;
-    event->pressure         = tipPressure;
-    event->auxPressure      = auxPressure;
-    event->twist            = twist;
-
+    event->position.x       = CAST_FIXED_TO_DOUBLE(x);
+    event->position.y       = CAST_FIXED_TO_DOUBLE(y);
+    event->position.z       = CAST_FIXED_TO_DOUBLE(z);
+    event->pressure         = CAST_FIXED_TO_DOUBLE(tipPressure);
+    event->auxPressure      = CAST_FIXED_TO_DOUBLE(auxPressure);
+    event->angle.twist      = CAST_FIXED_TO_DOUBLE(twist);
 
     // Let's assume no tip pressure means finger
     switch ( event->transducerType ) {
         case kIOHIDDigitizerTransducerTypeFinger:
             event->identity = 2;        // Multitouch interprets this as 'finger', hard code to 2 or index finger
             event->orientationType = kIOHIDDigitizerOrientationTypeQuality;
-            event->orientation.quality.majorRadius = 5<<16;
-            event->orientation.quality.minorRadius = 5<<16;
-            event->orientation.polar.majorRadius = 5<<16;
-            event->orientation.polar.minorRadius = 5<<16;
+            event->orientation.quality.majorRadius = CAST_FIXED_TO_DOUBLE(5<<16);
+            event->orientation.quality.minorRadius = CAST_FIXED_TO_DOUBLE(5<<16);
+            event->orientation.polar.majorRadius = CAST_FIXED_TO_DOUBLE(5<<16);
+            event->orientation.polar.minorRadius = CAST_FIXED_TO_DOUBLE(5<<16);
             break;
         default:
-            event->orientation.quality.majorRadius = 3<<16;
-            event->orientation.quality.minorRadius = 3<<16;
-            event->orientation.polar.majorRadius = 3<<16;
-            event->orientation.polar.minorRadius = 3<<16;
+            event->orientation.quality.majorRadius = CAST_FIXED_TO_DOUBLE(3<<16);
+            event->orientation.quality.minorRadius = CAST_FIXED_TO_DOUBLE(3<<16);
+            event->orientation.polar.majorRadius = CAST_FIXED_TO_DOUBLE(3<<16);
+            event->orientation.polar.minorRadius = CAST_FIXED_TO_DOUBLE(3<<16);
             break;
     }
 
@@ -875,7 +966,7 @@ IOHIDEvent * IOHIDEvent::digitizerEvent(
 // IOHIDEvent::digitizerEventWithTiltOrientation
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 IOHIDEvent * IOHIDEvent::digitizerEventWithTiltOrientation(
-                                        AbsoluteTime                    timeStamp,
+                                        UInt64                          timeStamp,
                                         UInt32                          transducerID,
                                         IOHIDDigitizerTransducerType    type,
                                         bool                            inRange,
@@ -894,15 +985,15 @@ IOHIDEvent * IOHIDEvent::digitizerEventWithTiltOrientation(
     IOHIDDigitizerEventData * event = NULL;
 
     me = IOHIDEvent::digitizerEvent(timeStamp, transducerID, type, inRange, buttonState, x, y, tipPressure, auxPressure, twist, options);
-    require(me, exit);
+    __Require(me, exit);
 
     event = (IOHIDDigitizerEventData *)me->_data;
-    require(event, exit);
+    __Require(event, exit);
 
     event->orientationType = kIOHIDDigitizerOrientationTypeTilt;
-
-    event->orientation.tilt.x = xTilt;
-    event->orientation.tilt.y = xTilt;
+    
+    event->orientation.tilt.x = CAST_FIXED_TO_DOUBLE(xTilt);
+    event->orientation.tilt.y = CAST_FIXED_TO_DOUBLE(xTilt);
 
 exit:
     return me;
@@ -912,7 +1003,7 @@ exit:
 // IOHIDEvent::digitizerEventWithPolarOrientation
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 IOHIDEvent * IOHIDEvent::digitizerEventWithPolarOrientation(
-                                        AbsoluteTime                    timeStamp,
+                                        UInt64                          timeStamp,
                                         UInt32                          transducerID,
                                         IOHIDDigitizerTransducerType    type,
                                         bool                            inRange,
@@ -931,15 +1022,15 @@ IOHIDEvent * IOHIDEvent::digitizerEventWithPolarOrientation(
     IOHIDDigitizerEventData * event = NULL;
 
     me = IOHIDEvent::digitizerEvent(timeStamp, transducerID, type, inRange, buttonState, x, y, tipPressure, auxPressure, twist, options);
-    require(me, exit);
+    __Require(me, exit);
 
     event = (IOHIDDigitizerEventData *)me->_data;
-    require(event, exit);
+    __Require(event, exit);
 
     event->orientationType = kIOHIDDigitizerOrientationTypePolar;
 
-    event->orientation.polar.altitude   = altitude;
-    event->orientation.polar.azimuth    = azimuth;
+    event->orientation.polar.altitude   = CAST_FIXED_TO_DOUBLE(altitude);
+    event->orientation.polar.azimuth    = CAST_FIXED_TO_DOUBLE(azimuth);
 
 exit:
     return me;
@@ -949,7 +1040,7 @@ exit:
 // IOHIDEvent::digitizerEventWithPolarOrientation
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 IOHIDEvent * IOHIDEvent::digitizerEventWithPolarOrientation(
-                                        AbsoluteTime                    timeStamp,
+                                        UInt64                          timeStamp,
                                         UInt32                          transducerID,
                                         IOHIDDigitizerTransducerType    type,
                                         bool                            inRange,
@@ -969,12 +1060,12 @@ IOHIDEvent * IOHIDEvent::digitizerEventWithPolarOrientation(
     IOHIDDigitizerEventData * event = NULL;
 
     IOHIDEvent * me = IOHIDEvent::digitizerEventWithPolarOrientation(timeStamp, transducerID, type, inRange, buttonState, x, y, z, tipPressure, auxPressure, twist, altitude, azimuth, options);
-    require(me, exit);
+    __Require(me, exit);
  
     event = (IOHIDDigitizerEventData *)me->_data;
  
-    event->orientation.polar.quality = quality;
-    event->orientation.polar.density = density;
+    event->orientation.polar.quality = CAST_FIXED_TO_DOUBLE(quality);
+    event->orientation.polar.density = CAST_FIXED_TO_DOUBLE(density);
     
 exit:
     return me;
@@ -984,7 +1075,7 @@ exit:
 // IOHIDEvent::digitizerEventWithPolarOrientation
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 IOHIDEvent * IOHIDEvent::digitizerEventWithPolarOrientation(
-                                        AbsoluteTime                    timeStamp,
+                                        UInt64                          timeStamp,
                                         UInt32                          transducerID,
                                         IOHIDDigitizerTransducerType    type,
                                         bool                            inRange,
@@ -1006,12 +1097,12 @@ IOHIDEvent * IOHIDEvent::digitizerEventWithPolarOrientation(
     IOHIDDigitizerEventData * event = NULL;
 
     IOHIDEvent * me = IOHIDEvent::digitizerEventWithPolarOrientation(timeStamp, transducerID, type, inRange, buttonState, x, y, z, tipPressure, auxPressure, twist, altitude, azimuth, quality, density, options);
-    require(me, exit);
+    __Require(me, exit);
 
     event = (IOHIDDigitizerEventData *)me->_data;
-
-    event->orientation.polar.majorRadius = majorRadius;
-    event->orientation.polar.minorRadius = minorRadius;
+    
+    event->orientation.polar.majorRadius = CAST_FIXED_TO_DOUBLE(majorRadius);
+    event->orientation.polar.minorRadius = CAST_FIXED_TO_DOUBLE(minorRadius);
 
 exit:
     return me;
@@ -1022,7 +1113,7 @@ exit:
 // IOHIDEvent::digitizerEventWithQualityOrientation
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 IOHIDEvent * IOHIDEvent::digitizerEventWithQualityOrientation(
-                                        AbsoluteTime                    timeStamp,
+                                        UInt64                          timeStamp,
                                         UInt32                          transducerID,
                                         IOHIDDigitizerTransducerType    type,
                                         bool                            inRange,
@@ -1044,18 +1135,18 @@ IOHIDEvent * IOHIDEvent::digitizerEventWithQualityOrientation(
     IOHIDDigitizerEventData * event = NULL;
 
     me = IOHIDEvent::digitizerEvent(timeStamp, transducerID, type, inRange, buttonState, x, y, tipPressure, auxPressure, twist, options);
-    require(me, exit);
+    __Require(me, exit);
 
     event = (IOHIDDigitizerEventData *)me->_data;
-    require(event, exit);
+    __Require(event, exit);
 
     event->orientationType = kIOHIDDigitizerOrientationTypeQuality;
-
-    event->orientation.quality.quality          = quality;
-    event->orientation.quality.density          = density;
-    event->orientation.quality.irregularity     = irregularity;
-    event->orientation.quality.majorRadius      = majorRadius;
-    event->orientation.quality.minorRadius      = minorRadius;
+    
+    event->orientation.quality.quality          = CAST_FIXED_TO_DOUBLE(quality);
+    event->orientation.quality.density          = CAST_FIXED_TO_DOUBLE(density);
+    event->orientation.quality.irregularity     = CAST_FIXED_TO_DOUBLE(irregularity);
+    event->orientation.quality.majorRadius      = CAST_FIXED_TO_DOUBLE(majorRadius);
+    event->orientation.quality.minorRadius      = CAST_FIXED_TO_DOUBLE(minorRadius);
 
 exit:
     return me;
@@ -1065,7 +1156,7 @@ exit:
 // IOHIDEvent::powerEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 IOHIDEvent * IOHIDEvent::powerEvent(
-                                   AbsoluteTime            timeStamp,
+                                   UInt64                  timeStamp,
                                    int64_t                 measurement,
                                    IOHIDPowerType          powerType,
                                    IOHIDPowerSubType       powerSubType,
@@ -1092,7 +1183,7 @@ IOHIDEvent * IOHIDEvent::powerEvent(
 // IOHIDEvent::vendorDefinedEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 IOHIDEvent * IOHIDEvent::vendorDefinedEvent(
-                                           AbsoluteTime            timeStamp,
+                                           UInt64                  timeStamp,
                                            UInt32                  usagePage,
                                            UInt32                  usage,
                                            UInt32                  version,
@@ -1125,7 +1216,7 @@ IOHIDEvent * IOHIDEvent::vendorDefinedEvent(
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 // IOHIDEvent::biometricEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
-IOHIDEvent * IOHIDEvent::biometricEvent(AbsoluteTime timeStamp, IOFixed level, IOHIDBiometricEventType eventType, IOOptionBits options)
+IOHIDEvent * IOHIDEvent::biometricEvent(UInt64 timeStamp, IOFixed level, IOHIDBiometricEventType eventType, IOOptionBits options)
 {
     IOHIDEvent *me = new IOHIDEvent;
 
@@ -1148,7 +1239,7 @@ IOHIDEvent * IOHIDEvent::biometricEvent(AbsoluteTime timeStamp, IOFixed level, I
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 // IOHIDEvent::biometricEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
-IOHIDEvent * IOHIDEvent::biometricEvent(AbsoluteTime timeStamp, IOFixed level, IOHIDBiometricEventType eventType, UInt32 usagePage, UInt32 usage, UInt8 tapCount, IOOptionBits options)
+IOHIDEvent * IOHIDEvent::biometricEvent(UInt64 timeStamp, IOFixed level, IOHIDBiometricEventType eventType, UInt32 usagePage, UInt32 usage, UInt8 tapCount, IOOptionBits options)
 {
     IOHIDEvent *me = IOHIDEvent::biometricEvent(timeStamp, level, eventType, options);
     
@@ -1168,7 +1259,7 @@ IOHIDEvent * IOHIDEvent::biometricEvent(AbsoluteTime timeStamp, IOFixed level, I
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 // IOHIDEvent::atmosphericPressureEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
-IOHIDEvent * IOHIDEvent::atmosphericPressureEvent(AbsoluteTime timeStamp, IOFixed level, UInt32 sequence, IOOptionBits options)
+IOHIDEvent * IOHIDEvent::atmosphericPressureEvent(UInt64 timeStamp, IOFixed level, UInt32 sequence, IOOptionBits options)
 {
     IOHIDEvent *me = new IOHIDEvent;
     
@@ -1188,7 +1279,7 @@ IOHIDEvent * IOHIDEvent::atmosphericPressureEvent(AbsoluteTime timeStamp, IOFixe
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 // IOHIDEvent::standardGameControllerEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
-IOHIDEvent * IOHIDEvent::standardGameControllerEvent(AbsoluteTime                    timeStamp,
+IOHIDEvent * IOHIDEvent::standardGameControllerEvent(UInt64                          timeStamp,
                                                      IOFixed                         dpadUp,
                                                      IOFixed                         dpadDown,
                                                      IOFixed                         dpadLeft,
@@ -1204,9 +1295,9 @@ IOHIDEvent * IOHIDEvent::standardGameControllerEvent(AbsoluteTime               
     IOHIDEvent *me = new IOHIDEvent;
     IOHIDGameControllerEventData *event = NULL;
     
-    require(me, exit);
+    __Require(me, exit);
     
-    require_action(me->initWithTypeTimeStamp(kIOHIDEventTypeGameController, timeStamp, options | kIOHIDEventOptionIsAbsolute), exit, me->release());
+    __Require_Action(me->initWithTypeTimeStamp(kIOHIDEventTypeGameController, timeStamp, options | kIOHIDEventOptionIsAbsolute), exit, me->release());
     
     event = (IOHIDGameControllerEventData *)me->_data;
  
@@ -1228,7 +1319,7 @@ exit:
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 // IOHIDEvent::extendedGameControllerEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
-IOHIDEvent * IOHIDEvent::extendedGameControllerEvent(AbsoluteTime                    timeStamp,
+IOHIDEvent * IOHIDEvent::extendedGameControllerEvent(UInt64                          timeStamp,
                                                      IOFixed                         dpadUp,
                                                      IOFixed                         dpadDown,
                                                      IOFixed                         dpadLeft,
@@ -1249,7 +1340,7 @@ IOHIDEvent * IOHIDEvent::extendedGameControllerEvent(AbsoluteTime               
 {
     IOHIDEvent *me = standardGameControllerEvent(timeStamp, dpadUp, dpadDown, dpadLeft, dpadRight, faceX, faceY, faceA, faceB, shoulderL1, shoulderR1, options);
     IOHIDGameControllerEventData *event = NULL;
-    require(me, exit);
+    __Require(me, exit);
     
     event = (IOHIDGameControllerEventData *)me->_data;
     
@@ -1266,9 +1357,70 @@ exit:
 }
 
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+// IOHIDEvent::extendedGameControllerEventWithOptionalButtons
+//++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+IOHIDEvent * IOHIDEvent::extendedGameControllerEventWithOptionalButtons(
+        UInt64                          timeStamp,
+        IOFixed                         dpadUp,
+        IOFixed                         dpadDown,
+        IOFixed                         dpadLeft,
+        IOFixed                         dpadRight,
+        IOFixed                         faceX,
+        IOFixed                         faceY,
+        IOFixed                         faceA,
+        IOFixed                         faceB,
+        IOFixed                         shoulderL1,
+        IOFixed                         shoulderR1,
+        IOFixed                         shoulderL2,
+        IOFixed                         shoulderR2,
+        IOFixed                         joystickX,
+        IOFixed                         joystickY,
+        IOFixed                         joystickZ,
+        IOFixed                         joystickRz,
+        bool                            thumbstickButtonLeft,
+        bool                            thumbstickButtonRight,
+        IOFixed                         shoulderL4,
+        IOFixed                         shoulderR4,
+        IOFixed                         bottomM1,
+        IOFixed                         bottomM2,
+        IOFixed                         bottomM3,
+        IOFixed                         bottomM4,
+        IOOptionBits                    options)
+{
+    IOHIDEvent *me = standardGameControllerEvent(timeStamp, dpadUp, dpadDown, dpadLeft, dpadRight, faceX, faceY, faceA, faceB, shoulderL1, shoulderR1, options);
+    IOHIDGameControllerEventData *event = NULL;
+    __IOHIDGameControllerEventData *extData = NULL;
+    __Require(me, exit);
+
+    event = (IOHIDGameControllerEventData *)me->_data;
+    extData = (__IOHIDGameControllerEventData *)me->_data;
+
+    event->controllerType = kIOHIDGameControllerTypeExtended;
+    event->shoulder.l2  = shoulderL2;
+    event->shoulder.r2  = shoulderR2;
+    event->joystick.x   = joystickX;
+    event->joystick.y   = joystickY;
+    event->joystick.z   = joystickZ;
+    event->joystick.rz  = joystickRz;
+
+    extData->bottom.m1 = bottomM1;
+    extData->bottom.m2 = bottomM2;
+    extData->bottom.m3 = bottomM3;
+    extData->bottom.m4 = bottomM4;
+
+    extData->thumbstickButtonLeft = thumbstickButtonLeft;
+    extData->thumbstickButtonRight = thumbstickButtonRight;
+    extData->l4  = shoulderL4;
+    extData->r4  = shoulderR4;
+
+exit:
+    return me;
+}
+
+//++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 // IOHIDEvent::humidityEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
-IOHIDEvent * IOHIDEvent::humidityEvent(AbsoluteTime timeStamp, IOFixed rh, UInt32 sequence, IOOptionBits options)
+IOHIDEvent * IOHIDEvent::humidityEvent(UInt64 timeStamp, IOFixed rh, UInt32 sequence, IOOptionBits options)
 {
     IOHIDEvent *me = new IOHIDEvent;
     
@@ -1288,7 +1440,7 @@ IOHIDEvent * IOHIDEvent::humidityEvent(AbsoluteTime timeStamp, IOFixed rh, UInt3
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 // IOHIDEvent::brightnessEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
-IOHIDEvent * IOHIDEvent::brightnessEvent(AbsoluteTime timeStamp, IOFixed currentBrightness, IOFixed targetBrightness, UInt64 transitionTime, IOOptionBits options)
+IOHIDEvent * IOHIDEvent::brightnessEvent(UInt64 timeStamp, IOFixed currentBrightness, IOFixed targetBrightness, UInt64 transitionTime, IOOptionBits options)
 {
     IOHIDEvent *me = new IOHIDEvent;
     
@@ -1309,7 +1461,7 @@ IOHIDEvent * IOHIDEvent::brightnessEvent(AbsoluteTime timeStamp, IOFixed current
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 // IOHIDEvent::orienrationEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
-IOHIDEvent *   IOHIDEvent::orientationEvent(AbsoluteTime timeStamp, UInt32 orientationType, IOOptionBits options)
+IOHIDEvent *   IOHIDEvent::orientationEvent(UInt64 timeStamp, UInt32 orientationType, IOOptionBits options)
 {
     IOHIDEvent *me = new IOHIDEvent;
     
@@ -1328,7 +1480,7 @@ IOHIDEvent *   IOHIDEvent::orientationEvent(AbsoluteTime timeStamp, UInt32 orien
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 // IOHIDEvent::genericGestureEvent
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
-IOHIDEvent * IOHIDEvent::genericGestureEvent(AbsoluteTime timeStamp, IOHIDGenericGestureType gestureType, IOOptionBits options)
+IOHIDEvent * IOHIDEvent::genericGestureEvent(UInt64 timeStamp, IOHIDGenericGestureType gestureType, IOOptionBits options)
 {
     IOHIDEvent *me = new IOHIDEvent;
     
@@ -1344,12 +1496,36 @@ IOHIDEvent * IOHIDEvent::genericGestureEvent(AbsoluteTime timeStamp, IOHIDGeneri
     return me;
 }
 
+//++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+// IOHIDEvent::heartrateEvent
+//++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+IOHIDEvent * IOHIDEvent::heartRateEvent(
+                                   UInt64                   timeStamp,
+                                   UInt32                   heartRate,
+                                   IOOptionBits             options)
+{
+   
+    IOHIDEvent *me = new IOHIDEvent;
+    
+    if (me && !me->initWithTypeTimeStamp(kIOHIDEventTypeHeartRate, timeStamp, options)) {
+        me->release();
+        return NULL;
+    }
+    
+    __IOHIDHeartRateEventData *event = (__IOHIDHeartRateEventData *) me->_data;
+    event->base.rate = heartRate;
+    event->base.confidence = 1.0;
+    event->base.location = kIOHIDHeartRateSensorLocationUnknown;
+    event->base.generationCount = 0;
+    return me;
+}
 
 //==============================================================================
 // IOHIDEvent::appendChild
 //==============================================================================
 void IOHIDEvent::appendChild(IOHIDEvent *childEvent)
 {
+    childEvent->_parent = this;
     if (!_children) {
         const OSObject *events[] = { childEvent };
 
@@ -1476,15 +1652,6 @@ void IOHIDEvent::setDoubleValue( IOHIDEventField         key,
 //==============================================================================
 size_t IOHIDEvent::getLength()
 {
-    _eventCount = 0;
-    return getLength(&_eventCount);
-}
-
-//==============================================================================
-// IOHIDEvent::getLength
-//==============================================================================
-IOByteCount IOHIDEvent::getLength(UInt32 * count)
-{
     IOByteCount length = _data->size;
 
     length += sizeof(IOHIDSystemQueueElement);
@@ -1498,46 +1665,12 @@ IOByteCount IOHIDEvent::getLength(UInt32 * count)
 
         for(i=0 ;i<childCount; i++) {
             if ( (child = (IOHIDEvent *)_children->getObject(i)) ) {
-                length += child->getLength(count) - sizeof(IOHIDSystemQueueElement);
+                length += child->getLength();
             }
         }
     }
-
-    if ( count )
-        *count = *count + 1;
 
     return length;
-}
-
-//==============================================================================
-// IOHIDEvent::appendBytes
-//==============================================================================
-IOByteCount IOHIDEvent::appendBytes(UInt8 * bytes, IOByteCount withLength)
-{
-    IOByteCount size = 0;
-
-    size = _data->size;
-
-    if ( size > withLength )
-        return 0;
-
-    bcopy(_data, bytes, size);
-
-    if ( _children )
-    {
-        UInt32          i, childCount;
-        IOHIDEvent *    child;
-
-        childCount = _children->getCount();
-
-        for(i=0 ;i<childCount; i++) {
-            if ( (child = (IOHIDEvent *)_children->getObject(i)) ) {
-                size += child->appendBytes(bytes + size, withLength - size);
-            }
-        }
-    }
-
-    return size;
 }
 
 //==============================================================================
@@ -1549,50 +1682,51 @@ IOHIDEvent * IOHIDEvent::withBytes(     const void *            bytes,
     IOHIDSystemQueueElement *   queueElement= NULL;
     IOHIDEvent *                parent      = NULL;
     UInt32                      index       = 0;
-    UInt32                      total       = 0;
     UInt32                      offset      = 0;
     UInt32                      sz          = 0;
     UInt32                      attributeLength = 0;
     UInt32                      eventCount = 0;
     UInt32                      eventDataSize = 0;
     UInt32                      eventDataType = 0;
-
-    if ( !bytes || !size || ( sizeof(IOHIDSystemQueueElement) > size ) ) {
+    
+    if ( !bytes || !size ) {
         return NULL;
     }
 
-    queueElement    = (IOHIDSystemQueueElement *)bytes;
-    total           = (UInt32)size - sizeof(IOHIDSystemQueueElement);
-
-
-    eventCount = queueElement->eventCount;
-    attributeLength = queueElement->attributeLength;
-    // to prevent complier reordering
-    // local assignment should be enforced
-    // before validation (55894984)
-    COMPILER_BARRIER();
-
-    for (index=0; index < eventCount && offset<total; index++)
+    for (index=0; offset < size; index++)
     {
-        if (os_add_overflow(attributeLength, offset, &sz)) {
+        if ( sizeof(IOHIDSystemQueueElement) >= (size - offset) ) {
             break;
         }
+        
+        queueElement = (IOHIDSystemQueueElement *)((UInt8 *)bytes + offset);
+        attributeLength = queueElement->attributeLength;
+        
+        // to prevent complier reordering
+        // local assignment should be enforced
+        // before validation (55894984)
+        COMPILER_BARRIER();
+        
+        if ( os_add3_overflow(sizeof(IOHIDSystemQueueElement), attributeLength, offset, &offset) ) {
+            break;
+        }
+        COMPILER_BARRIER();
         
         // Can bad value of offset cause overflow ??
         // we already checked that above
         
-        if ( (attributeLength + offset) > total ) {
+        if ( offset >= size ) {
             break;
         }
         
-        if ((total - (attributeLength + offset)) < sizeof(IOHIDEventData) ) {
+        if ( (size - offset) < sizeof(IOHIDEventData) ) {
             break;
         }
         
 
-        IOHIDEventData *eventData = (IOHIDEventData *)(queueElement->payload + attributeLength + offset);
+        IOHIDEventData *eventData = (IOHIDEventData *)(queueElement->payload + attributeLength);
         
-        if (!eventData) {
+        if ( !eventData ) {
             break;
         }
         
@@ -1603,38 +1737,39 @@ IOHIDEvent * IOHIDEvent::withBytes(     const void *            bytes,
         if ( eventDataType >= kIOHIDEventTypeCount ) {
             break;
         }
+
+        // Back calculate additional capacity needed
+        IOHIDEventGetSize(eventDataType, sz);
+        if (sz > eventDataSize) {
+            break;
+        }
         
-        IOHIDEvent *event = IOHIDEvent::withType(eventDataType);
+
+        // Validate eventDataSize against remaining input buffer before any allocation.
+        if ((size - offset) < eventDataSize) {
+            break;
+        }
+
+        IOHIDEvent *event = new IOHIDEvent;
 
         if ( !event ) {
             break;
         }
-        
-        if ( eventDataSize < event->_data->size ) {
+
+        if (!event->initWithType(eventDataType, eventDataSize - sz) ||
+            eventDataSize != event->_data->size) {
             event->release();
             break;
-        }
-        
-        if ( (total - (attributeLength + offset)) < eventDataSize ) {
-            event->release();
-            break;
-        }
-        
-        if ( eventDataType == kIOHIDEventTypeVendorDefined ) {
-            
-            if ( !event->initWithCapacity(eventDataSize) ) {
-                event->release();
-                break;
-            }
         }
         
         bcopy(eventData, event->_data, event->_data->size);
-        AbsoluteTime_to_scalar(&(event->_timeStamp)) = queueElement->timeStamp;
+        event->_timeStamp = queueElement->timeStamp;
         event->_options = queueElement->options;
         event->_senderID = queueElement->senderID;
 
         if ( !parent ) {
             parent = event;
+            eventCount = queueElement->eventCount;
         }
         else {
             //Append event here;
@@ -1642,10 +1777,14 @@ IOHIDEvent * IOHIDEvent::withBytes(     const void *            bytes,
             event->release();
         }
         
-        if ( ((UInt32) (offset + eventDataSize) ) <= offset ) {
+        if ( index >= (eventCount - 1) ) {
             break;
         }
-        offset += eventDataSize;
+        
+        if ( os_add_overflow(offset, eventDataSize, &offset) ) {
+            break;
+        }
+        COMPILER_BARRIER();
     }
 
     return parent;
@@ -1658,57 +1797,110 @@ OSArray* IOHIDEvent::getChildren()
 {
     return _children;
 }
+
 //==============================================================================
 // IOHIDEvent::readBytes
 //==============================================================================
 IOByteCount IOHIDEvent::readBytes(void * bytes, IOByteCount withLength)
 {
-    IOHIDSystemQueueElement *   queueElement= NULL;
+    UInt32 count = 0;
+    return readBytes(bytes, withLength, &count);
+}
+
+//==============================================================================
+// IOHIDEvent::readBytes
+//==============================================================================
+IOByteCount IOHIDEvent::readBytes(void * bytes, IOByteCount withLength, UInt32* outCount)
+{
+    IOByteCount size = 0;
+    IOHIDSystemQueueElement * queueElement = NULL;
     
     if ( withLength < sizeof(IOHIDSystemQueueElement) )
         return 0;
     
     queueElement    = (IOHIDSystemQueueElement *)bytes;
 
-    queueElement->timeStamp         = *((uint64_t *)&_timeStamp);
+    queueElement->timeStamp         = _timeStamp;
     queueElement->options           = _options;
-    queueElement->eventCount        = _eventCount;
     queueElement->senderID          = _senderID;
     queueElement->attributeLength   = 0;
+    
+    size += sizeof(IOHIDSystemQueueElement);
 
-    //bytes += sizeof(IOHIDSystemQueueElement);
-    withLength -= sizeof(IOHIDSystemQueueElement);
+    if ( (size + _data->size) > withLength )
+        return 0;
 
-    return appendBytes((UInt8 *)queueElement->payload, withLength);
+    if ( _parent ) {
+        if ( _parent->_data ) {
+            _data->depth = _parent->_data->depth + 1;
+        }
+    }
+    
+    bcopy(_data, (UInt8*)bytes + size, _data->size);
+    size += _data->size;
+
+    if ( _children )
+    {
+        UInt32          i, childCount;
+        IOHIDEvent *    child;
+
+        childCount = _children->getCount();
+
+        for(i=0 ;i<childCount; i++) {
+            if ( (child = (IOHIDEvent *)_children->getObject(i)) ) {
+                size += child->readBytes((UInt8*)bytes + size, withLength - size, outCount);
+            }
+        }
+    }
+    
+    if ( outCount ) {
+        *outCount = *outCount + 1;
+    }
+    
+    queueElement->eventCount = *outCount;
+
+    return size;
 }
 
+//==============================================================================
+// IOHIDEvent::createBytes
+//==============================================================================
+// Note: this function only serializes one level of children.
 OSData *IOHIDEvent::createBytes()
 {
     OSData *result = NULL;
     IOHIDSystemQueueElement queueElement = { 0 };
     
     result = OSData::withCapacity((unsigned int)getLength());
-    require(result, exit);
+    __Require(result, exit);
     
-    queueElement.timeStamp         = *((uint64_t *)&_timeStamp);
+    queueElement.timeStamp         = _timeStamp;
     queueElement.options           = _options;
-    queueElement.eventCount        = _eventCount;
+    queueElement.eventCount        = 1;
     queueElement.senderID          = _senderID;
     queueElement.attributeLength   = 0;
     
     result->appendBytes(&queueElement, sizeof(queueElement));
     result->appendBytes(_data, _data->size);
     
-    require_quiet(_children, exit);
+    __Require_Quiet(_children, exit);
     
     for (unsigned int i = 0; i < _children->getCount(); i++) {
         IOHIDEvent *child = (IOHIDEvent *)_children->getObject(i);
-        if (!child) {
+        if ( !child ) {
             continue;
         }
+                
+        queueElement.timeStamp         = child->_timeStamp;
+        queueElement.options           = child->_options;
+        queueElement.senderID          = child->_senderID;
+        queueElement.attributeLength   = 0;
         
+        result->appendBytes(&queueElement, sizeof(queueElement));
         result->appendBytes(child->_data, child->_data->size);
     }
+    
+    queueElement.eventCount += _children->getCount();
     
 exit:
     return result;
@@ -1737,6 +1929,16 @@ void IOHIDEvent::setPhase(IOHIDEventPhaseBits phase)
 void IOHIDEvent::setSenderID(uint64_t senderID)
 {
     _senderID = senderID;
+
+    if ( _children ) {
+        for (unsigned int i = 0; i < _children->getCount(); i++) {
+            IOHIDEvent *child = (IOHIDEvent *)_children->getObject(i);
+            if ( !child ) {
+                continue;
+            }
+            child->setSenderID(senderID);
+        }
+    }
 }
 
 //==============================================================================
@@ -1745,9 +1947,10 @@ void IOHIDEvent::setSenderID(uint64_t senderID)
 uint64_t IOHIDEvent::getLatency(uint32_t scaleFactor)
 {
     AbsoluteTime    delta = mach_absolute_time();
+    AbsoluteTime    ts = getTimeStamp();
     uint64_t        ns;
     
-    SUB_ABSOLUTETIME(&delta, &_timeStamp);
+    SUB_ABSOLUTETIME(&delta, &ts);
     
     absolutetime_to_nanoseconds(delta, &ns);
 

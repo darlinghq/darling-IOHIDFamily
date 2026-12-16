@@ -107,10 +107,10 @@ private:
         IOWorkLoop                  *workLoop;
         IOCommandGate               *commandGate;
         OSArray                     *deviceElements;
-        OSSet                     	*reportPool;
+        OSArray                     *reportPool;
         bool                        opened;
-        bool                        sleeping;
 		bool                        terminated;
+		IOMemoryMap                 *debugStats;
     };
 
     /*! @var reserved
@@ -124,6 +124,20 @@ private:
                            UInt32 reportID,
                            void *ctx);
     IOReturn addReportToPoolGated(IOMemoryDescriptor *report);
+
+	bool serializeDebugState(void *ref, OSSerialize *serializer);
+
+	/*! @function	publishProperties
+	 *  @abstract	Copy a set of properties from the provider and apply them to this service.
+	 *  @discussion	Called during `start` before service registration.
+	 */
+	void publishProperties();
+
+	/*! @function	setRequiredDextEntitlements
+	 *  @abstract	Set the entitlements needed for dexts to match against this interface.
+	 *  @discussion Called during `start` after applying properties from provider.
+	 */
+	void setRequiredDextEntitlements();
     
 protected:
 	
@@ -155,7 +169,7 @@ public:
         super::init().
         @param dictionary A dictionary associated with this IOHIDInterface
         instance.
-        @result True on sucess, or false otherwise. 
+        @result True on success, or false otherwise. 
     */
 
     virtual bool            init( OSDictionary * dictionary = 0 ) APPLE_KEXT_OVERRIDE;

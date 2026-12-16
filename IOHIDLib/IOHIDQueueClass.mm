@@ -27,9 +27,9 @@
 #import "IOHIDQueueClass.h"
 #import "HIDLibElement.h"
 #import <AssertMacros.h>
+#import <os/lock.h>
 #import "IOHIDLibUserClient.h"
 #import <IOKit/hid/IOHIDLibPrivate.h>
-#import "IOHIDDebug.h"
 #import <IOKit/hid/IOHIDAnalytics.h>
 
 @implementation IOHIDQueueClass
@@ -67,8 +67,10 @@ static IOReturn _getAsyncEventSource(void *iunknown, CFTypeRef *pSource)
         return kIOReturnBadArgument;
     }
     
+    os_unfair_lock_lock(&_queueLock);
     *pSource = _runLoopSource;
-    
+    os_unfair_lock_unlock(&_queueLock);
+
     return kIOReturnSuccess;
 }
 
@@ -84,7 +86,9 @@ static IOReturn _setDepth(void *iunknown,
 
 - (IOReturn)setDepth:(uint32_t)depth
 {
+    os_unfair_lock_lock(&_queueLock);
     _depth = depth;
+    os_unfair_lock_unlock(&_queueLock);
     return kIOReturnSuccess;
 }
 
@@ -102,7 +106,9 @@ static IOReturn _getDepth(void *iunknown, uint32_t *pDepth)
         return kIOReturnBadArgument;
     }
     
+    os_unfair_lock_lock(&_queueLock);
     *pDepth = _depth;
+    os_unfair_lock_unlock(&_queueLock);
     
     return kIOReturnSuccess;
 }
@@ -127,10 +133,9 @@ static IOReturn _addElement(void *iunknown,
     if (!element) {
         return kIOReturnBadArgument;
     }
-    
     input[0] = _queueToken;
     input[1] = (uint64_t)IOHIDElementGetCookie(element);
-    
+
     ret = IOConnectCallScalarMethod(_device.connect,
                                     kIOHIDLibUserClientAddElementToQueue,
                                     input,
@@ -233,10 +238,12 @@ static IOReturn _start(void *iunknown, IOOptionBits options __unused)
     
     // If the size of our queue changed after adding/remove elements, we will
     // have to remap our kernel memory.
+    os_unfair_lock_lock(&_queueLock);
     if (!_queueMemory || _queueSizeChanged) {
         [self mapMemory];
         _queueSizeChanged = false;
     }
+    os_unfair_lock_unlock(&_queueLock);
     
     return ret;
 }
@@ -272,9 +279,11 @@ static IOReturn _setValueAvailableCallback(void *iunknown,
 - (IOReturn)setValueAvailableCallback:(IOHIDCallback)callback
                               context:(void *)context
 {
+    os_unfair_lock_lock(&_queueLock);
     _valueAvailableCallback = callback;
     _valueAvailableContext = context;
-    
+    os_unfair_lock_unlock(&_queueLock);
+
     return kIOReturnSuccess;
 }
 
@@ -297,13 +306,14 @@ static IOReturn _copyNextValue(void *iunknown,
     uint32_t cookie;
     uint32_t dataSize;
     
-    require_action(pValue, exit, ret = kIOReturnBadArgument);
+    __Require_Action(pValue, exit, ret = kIOReturnBadArgument);
 
+    os_unfair_lock_lock(&_queueLock);
     [self updateUsageAnalytics];
     
     entry = IODataQueuePeek(_queueMemory);
-    require_action(entry, exit, ret = kIOReturnUnderrun);
-    
+    __Require_Action(entry, exit_locked, ret = kIOReturnUnderrun);
+
     elementValue = (IOHIDElementValue *)&(entry->data);
     cookie = (uint32_t)elementValue->cookie;
     
@@ -312,12 +322,14 @@ static IOReturn _copyNextValue(void *iunknown,
                                                    elementValue);
     if (*pValue && _IOHIDValueGetFlags(*pValue) & kIOHIDElementValueOOBReport) {
         uint64_t * reportAddress = (uint64_t *)elementValue->value;
-        [_device releaseOOBReport:*reportAddress];
+        [_device releaseReport:*reportAddress];
     }
     IODataQueueDequeue(_queueMemory, NULL, &dataSize);
-    require(*pValue, exit);
+    __Require(*pValue, exit_locked);
     
     ret = kIOReturnSuccess;
+exit_locked:
+    os_unfair_lock_unlock(&_queueLock);    
 exit:
     return ret;
 }
@@ -337,19 +349,24 @@ static void _queueCallback(CFMachPortRef port,
                  size:(CFIndex __unused)size
                  info:(void * __unused)info
 {
-    if (_valueAvailableCallback) {
-        (_valueAvailableCallback)(_valueAvailableContext,
-                                  kIOReturnSuccess,
-                                  (void *)&_queue);
+    os_unfair_lock_lock(&_queueLock);
+    IOHIDCallback callbackCopy = _valueAvailableCallback;
+    void * contextCopy = _valueAvailableContext;
+    os_unfair_lock_unlock(&_queueLock);
+    if (callbackCopy) {
+        (callbackCopy)(contextCopy,
+                       kIOReturnSuccess,
+                       (void *)&_queue);
     }
 }
 
+// Should only be called with _queueLock held, unless in dealloc, as dealloc should be atomic
 - (void)unmapMemory
 {
 #if !__LP64__
-    vm_address_t        mappedMem = (vm_address_t)_queueMemory;
+    vm_address_t        mappedMem = (vm_address_t)_queueHeader;
 #else
-    mach_vm_address_t   mappedMem = (mach_vm_address_t)_queueMemory;
+    mach_vm_address_t   mappedMem = (mach_vm_address_t)_queueHeader;
 #endif
     
     if (_queueMemory) {
@@ -357,7 +374,8 @@ static void _queueCallback(CFMachPortRef port,
                              (uint32_t)_queueToken,
                              mach_task_self(),
                              mappedMem);
-        
+
+        _queueHeader = NULL;
         _queueMemory = NULL;
         _queueMemorySize = 0;
     }
@@ -369,6 +387,7 @@ static void _queueCallback(CFMachPortRef port,
     }
 }
 
+// Must be called with _queueLock held
 - (void)mapMemory
 {
 #if !__LP64__
@@ -387,9 +406,9 @@ static void _queueCallback(CFMachPortRef port,
                        &mappedMem,
                        &memSize,
                        kIOMapAnywhere);
-    
-    _queueMemory = (IODataQueueMemory *)mappedMem;
-    _queueMemorySize = memSize;
+    _queueHeader = (IOHIDQueueHeader *)mappedMem;
+    _queueMemory = (IODataQueueMemory *)(mappedMem + sizeof(IOHIDQueueHeader));
+    _queueMemorySize = memSize - sizeof(IOHIDQueueHeader) - DATA_QUEUE_MEMORY_HEADER_SIZE - DATA_QUEUE_MEMORY_APPENDIX_SIZE;
 
     [self setupAnalytics];
 }
@@ -419,6 +438,7 @@ static void _queueCallback(CFMachPortRef port,
     _device = device;
     
     _queue = (IOHIDDeviceQueueInterface *)malloc(sizeof(*_queue));
+    _queueLock = OS_UNFAIR_LOCK_INIT;
     
     *_queue = (IOHIDDeviceQueueInterface) {
         // IUNKNOWN_C_GUTS
@@ -446,20 +466,20 @@ static void _queueCallback(CFMachPortRef port,
                                     2,
                                     &output,
                                     &outputCount);
-    require_noerr(ret, exit);
+    __Require_noErr(ret, exit);
     
     _queueToken = output;
     
     if (port == MACH_PORT_NULL) {
     
         _port = IODataQueueAllocateNotificationPort();
-        require_action(_port, exit, ret = kIOReturnNoMemory);
+        __Require_Action(_port, exit, ret = kIOReturnNoMemory);
         
         _machPort = CFMachPortCreateWithPort(kCFAllocatorDefault,
                                              _port,
                                              (CFMachPortCallBack)_queueCallback,
                                              &context, NULL);
-        require_action(_machPort, exit, ret = kIOReturnNoMemory);
+        __Require_Action(_machPort, exit, ret = kIOReturnNoMemory);
     } else {
         _port = port;
     }
@@ -468,7 +488,7 @@ static void _queueCallback(CFMachPortRef port,
         _runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault,
                                                        _machPort,
                                                        0);
-        require_action(_runLoopSource, exit, ret = kIOReturnNoMemory);
+        __Require_Action(_runLoopSource, exit, ret = kIOReturnNoMemory);
     } else {
         _runLoopSource = source;
         CFRetain(_runLoopSource);
@@ -483,7 +503,7 @@ static void _queueCallback(CFMachPortRef port,
                                          1,
                                          NULL,
                                          NULL);
-    require_noerr(ret, exit);
+    __Require_noErr(ret, exit);
     
 exit:
     if (ret != kIOReturnSuccess) {
@@ -562,7 +582,7 @@ exit:
     
     _usageAnalytics = IOHIDAnalyticsHistogramEventCreate(CFSTR("com.apple.hid.queueUsage"), (__bridge CFDictionaryRef)eventDesc, CFSTR("UsagePercent"), &analyticsConfig, 1);
 
-    require_action(_usageAnalytics, exit, HIDLogError("Unable to create queue analytics"));
+    __Require_Action(_usageAnalytics, exit, HIDLogError("Unable to create queue analytics"));
     
     IOHIDAnalyticsEventActivate(_usageAnalytics);
    
@@ -579,8 +599,8 @@ exit:
     uint32_t tail;
     uint64_t queueUsage;
 
-    require(_queueMemory, exit);
-    require(_usageAnalytics, exit);
+    __Require(_queueHeader && _queueMemory, exit);
+    __Require(_usageAnalytics, exit);
 
     head = (uint32_t)_queueMemory->head;
     tail = (uint32_t)_queueMemory->tail;
@@ -607,6 +627,22 @@ exit:
     return;
 }
 
+- (void)signalQueueEmpty
+{
+    if (!_queueHeader) {
+        return;
+    }
+
+    if (_queueHeader->status & kIOHIDQueueStatusBlocked) {
+        IOReturn result;
+        result = IOConnectCallScalarMethod(_device.connect,
+                                  kIOHIDLibUserClientResumeReports,
+                                  NULL, 0, NULL, NULL);
+        if (result != kIOReturnSuccess) {
+            HIDLog("kIOHIDLibUserClientResumeReports:%#x", result);
+        }
+    }
+}
 
 @end
 
@@ -755,7 +791,7 @@ static IOReturn _getNextEvent(void *iunknown,
     }
     
     ret = [self copyNextValue:&value];
-    require(ret == kIOReturnSuccess && value, exit);
+    __Require(ret == kIOReturnSuccess && value, exit);
     
     elementRef = IOHIDValueGetElement(value);
     element = [[HIDLibElement alloc] initWithElementRef:elementRef];

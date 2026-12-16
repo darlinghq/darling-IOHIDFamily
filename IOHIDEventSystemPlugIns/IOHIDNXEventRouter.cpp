@@ -30,7 +30,6 @@
 #include <IOKit/hid/IOHIDServiceKeys.h>
 #include <IOKit/hid/IOHIDKeys.h>
 #include <IOKit/hid/IOHIDLibPrivate.h>
-#include "IOHIDDebug.h"
 
 
 __BEGIN_DECLS
@@ -235,7 +234,7 @@ void IOHIDNXEventRouter::_queueEventSourceCallback(void * info)
     //self->dequeueHIDEvents();
     IOHIDNXEventRouter::_queueCallback(info);
 user_exit:
-    CFAllocatorDeallocate(kCFAllocatorSystemDefault, msg);
+    CFAllocatorDeallocate(kCFAllocatorDefault, msg);
 }
 
 

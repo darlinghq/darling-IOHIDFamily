@@ -23,12 +23,14 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/hid/IOHIDEventSystem.h>
 #include <IOKit/hidsystem/IOHIDParameter.h>
+#include <IOKit/hid/IOHIDLibPrivate.h>
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
 #include <CoreFoundation/CFLogUtilities.h>
-#include "IOHIDDebug.h"
 #include <AssertMacros.h>
+#include <sys/resource.h>
 #import <HIDPreferences/HIDPreferencesHelperListener.h>
+#import <HIDPreferences/HIDPreferencesPrivate.h>
 
 
 static HIDPreferencesHelperListener *__xpcListener  = nil;
@@ -50,7 +52,7 @@ static bool setupXPCHelper(void) {
 #pragma mark - load parameters
 static void IOHIDEventSystemLoadDefaultParameters (IOHIDEventSystemRef eventSystem) {
   
-    io_service_t service = IORegistryEntryFromPath(kIOMasterPortDefault, kIOServicePlane ":/IOResources/IOHIDSystem" );
+    io_service_t service = IORegistryEntryFromPath(kIOMainPortDefault, kIOServicePlane ":/IOResources/IOHIDSystem" );
     if( !service) {
         return;
     }
@@ -76,7 +78,7 @@ static bool setQos(void) {
     qosinfo.task_latency_qos_tier = LATENCY_QOS_TIER_0;
     qosinfo.task_throughput_qos_tier = THROUGHPUT_QOS_TIER_0;
     kr = task_policy_set(mach_task_self(), TASK_BASE_QOS_POLICY, (task_policy_t)&qosinfo, TASK_QOS_POLICY_COUNT);
-    require_action(kr == kIOReturnSuccess, exit, HIDLogError("Failed to set HIDEventSystem QOS"));
+    __Require_Action(kr == kIOReturnSuccess, exit, HIDLogError("Failed to set HIDEventSystem QOS"));
     
     ret = true;
 exit:
@@ -89,15 +91,15 @@ static bool initHIDSystem(void) {
     bool ret = false;
     
     IOHIDEventSystemRef eventSystem = IOHIDEventSystemCreate(kCFAllocatorDefault);
-    require_action(eventSystem, exit, HIDLogError("Failed to create HIDEventSystem"));
+    __Require_Action(eventSystem, exit, HIDLogError("Failed to create HIDEventSystem"));
    
     ret = IOHIDEventSystemOpen(eventSystem, NULL, NULL, NULL, 0);
-    require_action(ret == true, exit, HIDLogError("Failed to open HIDEventSystem"));
+    __Require_Action(ret == true, exit, HIDLogError("Failed to open HIDEventSystem"));
     
     IOHIDEventSystemLoadDefaultParameters (eventSystem);
     
     ret = setQos();
-    require(ret == true, exit);
+    __Require(ret == true, exit);
     
     ret = true;
 exit:
@@ -112,12 +114,20 @@ exit:
 
 #pragma mark -
 int main (int argc , const char * argv[]) {
-    
+
+    int ioreturn = setiopolicy_np(IOPOL_TYPE_VFS_ALLOW_LOW_SPACE_WRITES,
+                       IOPOL_SCOPE_PROCESS,
+                       IOPOL_VFS_ALLOW_LOW_SPACE_WRITES_ON);
+
+    if (!ioreturn) {
+        HIDLogError("setiopolicy_np returned error: %#x", ioreturn);
+    }
     
     bool supportEventSystem = false;
     
     if (argc > 1 && strcmp(argv[1], "eventSystem") == 0) {
         supportEventSystem = true;
+        UseLocalHIDPreferences = true;
     }
     
     if (!setupXPCHelper()) {

@@ -33,7 +33,7 @@
 #import <AssertMacros.h>
 #import <Foundation/NSDate.h>
 #import "IOHIDDeviceClass.h"
-#import "IOHIDDebug.h"
+#include <IOKit/hid/IOHIDLibPrivate.h>
 #include <IOKit/hid/IOHIDPrivateKeys.h>
 
 // See HID spec for explanation (6.2.2.7 Global Items)
@@ -43,6 +43,7 @@
 #define kIOHIDUnitKelvin        0x00010001
 
 #define kIOHIDUnitExponentVolt  7
+#define kIOHIDDefaultPollRateSec 5.0 
 
 @implementation IOHIDUPSClass
 
@@ -114,7 +115,15 @@
     } else if (props[@(kIOHIDGameControllerTypeKey)]) {
         _properties[@(kIOPSAccessoryCategoryKey)] = @(kIOPSAccessoryCategoryGameController);
     }
-    
+
+    NSNumber *pollRateSec = props[@(kIOHIDPowerFeaturePollRateSec)];
+    if (pollRateSec) {
+        _powerFeaturePollInterval = [pollRateSec doubleValue];
+        UPSLog("Using custom power feature poll rate: %.2f sec", _powerFeaturePollInterval);
+    } else {
+        _powerFeaturePollInterval = kIOHIDDefaultPollRateSec;
+    }
+
     UPSLog("properties: %@", _properties);
 }
 
@@ -229,6 +238,13 @@ static void logUpsEventDict(NSDictionary* dict, NSString* s)
                         break;
                     case kHIDUsage_BS_CycleCount:
                         element.psKey = @(kIOPMPSCycleCountKey);
+                        break;
+                }
+                break;
+            case kHIDPage_GenericDeviceControls:
+                switch (element.usage) {
+                    case kHIDUsage_GenDevControls_BatteryStrength:
+                        element.psKey = @(kIOPSCurrentCapacityKey);
                         break;
                 }
                 break;
@@ -379,15 +395,15 @@ static void logUpsEventDict(NSDictionary* dict, NSString* s)
             UPSLog("Feature element (UP : %x, U : %x) added for polling", element.usagePage, element.usage);
             
             /*
-             * Feature elements should be polled every 5 seconds. We create a
-             * timer here and return it with the array we pass back in the
-             * createAsyncEventSource method.
+             * Feature elements should be polled based on the configured interval.
+             * The interval can be customized via the kIOHIDPowerFeaturePollRateSec device
+             * property, otherwise defaults to 5s.
              */
             if (!_timer) {
-                UPSLog("Create time for polling feature reports");
-                
+                UPSLog("Create timer for polling feature reports (interval: %.2f sec)", _powerFeaturePollInterval);
+
                 _timer = [[NSTimer alloc] initWithFireDate:[NSDate date]
-                                                  interval:5.0
+                                                  interval:_powerFeaturePollInterval
                                                    repeats:YES
                                                      block:^(NSTimer *timer __unused)
                 {
@@ -395,9 +411,9 @@ static void logUpsEventDict(NSDictionary* dict, NSString* s)
                     // const and updated we can stop the timer.
                     bool needsUpdate = false;
                     for (id obj in _elements.feature) {
-                        HIDLibElement *element = (HIDLibElement*)obj;
-                        if (element.isConstant) {
-                            needsUpdate = !element.isUpdated;
+                        HIDLibElement *feature = (HIDLibElement*)obj;
+                        if (feature.isConstant) {
+                            needsUpdate = !feature.isUpdated;
                             if (needsUpdate) {
                                 break;
                             }
@@ -414,8 +430,8 @@ static void logUpsEventDict(NSDictionary* dict, NSString* s)
                     }
 
                     // only dispatch an event if the element values were updated.
-                    if ([self updateEvent] && _eventCallback) {
-                        logUpsEventDict(_upsEvent, @"timer dispatchEvent");
+                    if ([self pollEventUpdate] && _eventCallback) {
+                        logUpsEventDict(_upsUpdatedEvent, @"timer dispatchEvent");
 
                         (_eventCallback)(_eventTarget,
                                          kIOReturnSuccess,
@@ -498,7 +514,6 @@ static void logUpsEventDict(NSDictionary* dict, NSString* s)
     }
     
     for (HIDLibElement *element in elements) {
-        
         // we shouldn't query multiple times if given element is const feature element.
         if (element.isConstant && element.isUpdated) {
             continue;
@@ -535,13 +550,16 @@ static void logUpsEventDict(NSDictionary* dict, NSString* s)
         }
         
         ret = (*_transaction)->getValue(_transaction, element.elementRef, &value, 0);
-        
         if (ret == kIOReturnSuccess && value) {
             element.valueRef = value;
             element.isUpdated = YES;
             if (element.isConstant) {
                 UPSLog("Constant feature element UP : %x , U : %x updated", element.usagePage, element.usage);
             }
+        } else if (ret != kIOReturnSuccess) {
+            UPSLogError("Unable to update element UP: %x, U : %x failed(%#x)", element.usagePage, element.usage, ret);
+        } else {
+            UPSLogError("Unable to update element UP: %x, U : %x no value", element.usagePage, element.usage);
         }
     }
     
@@ -559,8 +577,6 @@ static void logUpsEventDict(NSDictionary* dict, NSString* s)
     bool isDischargingPrev = false; // Keeping this seperate bool for case when both charge / discharge is 1 (possible ??)
     bool isACSourcePrev = false;
     [_upsUpdatedEvent removeAllObjects];
-
-    [self updateElements:_elements.feature];
 
     for (HIDLibElement *element in _eventElements) {
         HIDLibElement *latest = [self latestElement:_eventElements
@@ -606,6 +622,13 @@ static void logUpsEventDict(NSDictionary* dict, NSString* s)
                         break;
                     case kHIDUsage_PD_InternalFailure:
                         newValue = element.integerValue ? @TRUE : @FALSE;
+                        break;
+                }
+                break;
+            case kHIDPage_GenericDeviceControls:
+                switch (element.usage) {
+                    case kHIDUsage_GenDevControls_BatteryStrength:
+                        translatedValue = element.integerValue;
                         break;
                 }
                 break;
@@ -856,6 +879,20 @@ static void _valueAvailableCallback(void *context,
     }
 }
 
+- (void)initialEventUpdate
+{
+    [self updateElements:_elements.input];
+    [self updateElements:_elements.feature];
+
+    [self updateEvent];
+}
+
+- (BOOL)pollEventUpdate
+{
+    [self updateElements:_elements.feature];
+    return [self updateEvent];
+}
+
 - (IOReturn)start:(NSDictionary * _Nonnull __unused)properties
           service:(io_service_t)service
 {
@@ -870,28 +907,28 @@ static void _valueAvailableCallback(void *context,
                                             &deviceProperties,
                                             kCFAllocatorDefault,
                                             0);
-    require_action(ret == kIOReturnSuccess, exit, {
+    __Require_Action(ret == kIOReturnSuccess, exit, {
         UPSLogError("Failed to query properties with error %x",(int)ret);
     });
     
     
-    require_action(deviceProperties, exit, {
+    __Require_Action(deviceProperties, exit, {
         UPSLogError("deviceProperties not valid");
         ret = kIOReturnInvalid;
     });
     
     
     [self parseProperties:(__bridge NSDictionary *)deviceProperties];
-    
+
     ret = IOCreatePlugInInterfaceForService(service,
                                             kIOHIDDeviceTypeID,
                                             kIOCFPlugInInterfaceID,
                                             &plugin, &score);
-    require_action(ret == kIOReturnSuccess , exit, {
+    __Require_Action(ret == kIOReturnSuccess , exit, {
         UPSLogError("Failed to create plugin interface with error %x",(int)ret);
     });
     
-    require_action(plugin, exit, {
+    __Require_Action(plugin, exit, {
         UPSLogError("Plugin not valid");
         ret = kIOReturnInvalid;
     });
@@ -899,27 +936,27 @@ static void _valueAvailableCallback(void *context,
     result = (*plugin)->QueryInterface(plugin,
                             CFUUIDGetUUIDBytes(kIOHIDDeviceDeviceInterfaceID),
                             (LPVOID *)&_device);
-    require_action(result == S_OK , exit, {
+    __Require_Action(result == S_OK , exit, {
         UPSLogError("Failed to get device interface with error %d",(int)result);
         ret = kIOReturnError;
     });
     
-    require_action(_device, exit, {
+    __Require_Action(_device, exit, {
         UPSLogError("Device not valid");
         ret = kIOReturnInvalid;
     });
     
     ret = (*_device)->open(_device, 0);
-    require_action(ret == kIOReturnSuccess, exit, {
+    __Require_Action(ret == kIOReturnSuccess, exit, {
          UPSLogError("Failed to open device with error %x",(int)ret);
     });
     
     ret = (*_device)->copyMatchingElements(_device, nil, &elements, 0);
-    require_action(ret == kIOReturnSuccess, exit, {
+    __Require_Action(ret == kIOReturnSuccess, exit, {
         UPSLogError("Failed to copy matching elements with error %x",(int)ret);
     });
     
-    require_action(elements, exit, {
+    __Require_Action(elements, exit, {
         UPSLogError("Elements not valid");
         ret = kIOReturnInvalid;
     });
@@ -929,13 +966,13 @@ static void _valueAvailableCallback(void *context,
     result = (*_device)->QueryInterface(_device,
                             CFUUIDGetUUIDBytes(kIOHIDDeviceQueueInterfaceID),
                             (LPVOID *)&_queue);
-    require_action(result == S_OK, exit, {
+    __Require_Action(result == S_OK, exit, {
         UPSLogError("Failed to get queue interface with error %d",(int)result);
         ret = kIOReturnError;
         
     });
     
-    require_action(_queue, exit, {
+    __Require_Action(_queue, exit, {
         UPSLogError("Queue not valid");
         ret = kIOReturnInvalid;
     });
@@ -944,12 +981,12 @@ static void _valueAvailableCallback(void *context,
     result = (*_device)->QueryInterface(_device,
                         CFUUIDGetUUIDBytes(kIOHIDDeviceTransactionInterfaceID),
                         (LPVOID *)&_transaction);
-    require_action(result == S_OK , exit, {
+    __Require_Action(result == S_OK , exit, {
         UPSLogError("Failed to get transaction interface with error %d",(int)result);
         ret = kIOReturnError;
     });
     
-    require_action(_transaction, exit, {
+    __Require_Action(_transaction, exit, {
         UPSLogError("Transaction not valid");
         ret = kIOReturnInvalid;
     });
@@ -970,19 +1007,17 @@ static void _valueAvailableCallback(void *context,
     }
     
     ret = (*_queue)->getAsyncEventSource(_queue, (CFTypeRef *)&_runLoopSource);
-    require(ret == kIOReturnSuccess && _runLoopSource, exit);
+    __Require(ret == kIOReturnSuccess && _runLoopSource, exit);
     
     ret = (*_queue)->setValueAvailableCallback(_queue,
                                                _valueAvailableCallback,
                                                (__bridge void *)self);
-    require_noerr(ret, exit);
+    __Require_noErr(ret, exit);
     
     ret = (*_queue)->start(_queue, 0);
-    require_noerr(ret, exit);
+    __Require_noErr(ret, exit);
     
-    // get the initial values for our input/feature elements
-    [self updateElements:_elements.input];
-    [self updateEvent];
+    [self initialEventUpdate];
     
     ret = kIOReturnSuccess;
     
@@ -1081,7 +1116,6 @@ static IOReturn _getEvent(void *iunknown, CFDictionaryRef *event)
         return kIOReturnBadArgument;
     }
     
-    [self updateEvent];
     *event = (__bridge CFDictionaryRef)_upsEvent;
 
     logUpsEventDict(_upsEvent, @"getEvent");
@@ -1249,6 +1283,7 @@ static IOReturn _createAsyncEventSource(void *iunknown, CFTypeRef *source)
     _upsEvent = [[NSMutableDictionary alloc] init];
     _upsUpdatedEvent = [[NSMutableDictionary alloc] init];
     _debugInformation = [[NSMutableDictionary alloc] init];
+    _powerFeaturePollInterval = kIOHIDDefaultPollRateSec;
     return self;
 }
 

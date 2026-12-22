@@ -302,7 +302,7 @@ typedef struct {
     NSArray        * elements;
 } AsyncCommitContext;
 
-static void _asyncCallback(void * context, IOReturn result, uint32_t bufferSize, uint64_t addr)
+static void _asyncCallback(void * context, IOReturn result, uint32_t bufferSize, uintptr_t addr)
 {
     HIDLibElement      * element;
     IOHIDValueRef        value;

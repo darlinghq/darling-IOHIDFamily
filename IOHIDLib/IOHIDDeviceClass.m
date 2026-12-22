@@ -37,16 +37,20 @@
 #import "IOHIDDescriptorParser.h"
 #import "IOHIDDescriptorParserPrivate.h"
 #import <IOKit/hidsystem/IOHIDLib.h>
+#ifndef DARLING // needs <pexpert/arm64/boot.h>, which the SDK lacks
 #import "IOHIDFamilyPrivate.h"
+#endif
 #import "IOHIDFamilyProbe.h"
 #import <IOKit/hid/IOHIDAnalytics.h>
 #import <IOKit/hid/IOHIDServiceKeys.h>
 #import <sys/types.h>
 #import <sys/sysctl.h>
+#ifndef DARLING
 #import <sys/proc_info.h>
 #import <libproc.h>
 #import "IOHIDGamePolicySupport.h"
 #import <CoreAnalytics/CoreAnalytics.h>
+#endif
 #if __has_include(<Rosetta/Rosetta.h>)
 #  include <Rosetta/Rosetta.h>
 #endif
@@ -61,22 +65,14 @@ IOHID_DYN_LINK_FUNCTION(Rosetta, rosetta_convert_to_rosetta_absolute_time, dyn_r
 
 const uint64_t GP_SIGNAL_WAIT_TIME_S = 1;
 
-#ifndef kIOHIDDeviceForceInterfaceRematchKey
-#define kIOHIDDeviceForceInterfaceRematchKey "HIDDeviceForceInterfaceRematch"
-#endif
-#ifndef kIOHIDTimeSyncEnabledKey
-#define kIOHIDTimeSyncEnabledKey "HIDTimeSyncEnabled"
-#endif
-#ifndef kIOHIDServiceRegistryNameKey
-#define kIOHIDServiceRegistryNameKey "IORegistryEntryName"
-#endif
-
+#ifndef DARLING
 static NSString *SetPropsPassthrough[] = {
     @kIOHIDMaxReportBufferCountKey,
     @kIOHIDReportBufferEntrySizeKey,
     @kIOHIDDeviceForceInterfaceRematchKey,
     @kIOHIDTimeSyncEnabledKey,
 };
+#endif
 
 
 @implementation IOHIDDeviceClass
@@ -430,6 +426,7 @@ exit:
 
 - (void)logProtectedServiceEvent
 {
+#ifndef DARLING
     if (_protectedEvent) {
         return;
     }
@@ -482,7 +479,6 @@ exit:
 
     hidAnalyticsEvent[@"TimeSinceLaunch"] = @(launchTime);
 
-#ifndef DARLING
     IOReturn gpStatus = kIOReturnSuccess;
     gpStatus = IOHIDAnalyticsGetConsoleModeStatus(^(bool consoleMode){
         hidAnalyticsEvent[@"ConsoleModeEnabled"] = @(consoleMode);
@@ -498,13 +494,10 @@ exit:
             return hidAnalyticsEvent;
         });
     }
-#else
-    (void)regID;
-    hidAnalyticsEvent[@"ConsoleModeEnabled"] = @(NO);
-#endif
 
     _protectedEvent = hidAnalyticsEvent;
     
+#endif
 }
 
 - (IOReturn)initConnect
@@ -689,10 +682,12 @@ static IOReturn _getProperty(void *iunknown,
                                                    (__bridge CFStringRef)key,
                                                    kCFAllocatorDefault,
                                                    0);
+#ifndef DARLING
         } else if ([key isEqualToString:@(kIOHIDServiceRegistryNameKey)]) {
             io_name_t className;
             IOObjectGetClass(_service, className);
             prop = CFStringCreateWithCString(kCFAllocatorDefault, className, kCFStringEncodingUTF8);
+#endif
         } else {
             prop = IORegistryEntrySearchCFProperty(_service,
                                                    kIOServicePlane,
@@ -744,6 +739,7 @@ static IOReturn _setProperty(void *iunknown,
         } else {
             [_queue start];
         }
+#ifndef DARLING
     } else {
         size_t count = sizeof(SetPropsPassthrough)/sizeof(SetPropsPassthrough[0]);
         for (size_t i = 0; i < count; i++) {
@@ -753,6 +749,7 @@ static IOReturn _setProperty(void *iunknown,
                 break;
             }
         }
+#endif
     }
     
 exit:

@@ -61,6 +61,16 @@ IOHID_DYN_LINK_FUNCTION(Rosetta, rosetta_convert_to_rosetta_absolute_time, dyn_r
 
 const uint64_t GP_SIGNAL_WAIT_TIME_S = 1;
 
+#ifndef kIOHIDDeviceForceInterfaceRematchKey
+#define kIOHIDDeviceForceInterfaceRematchKey "HIDDeviceForceInterfaceRematch"
+#endif
+#ifndef kIOHIDTimeSyncEnabledKey
+#define kIOHIDTimeSyncEnabledKey "HIDTimeSyncEnabled"
+#endif
+#ifndef kIOHIDServiceRegistryNameKey
+#define kIOHIDServiceRegistryNameKey "IORegistryEntryName"
+#endif
+
 static NSString *SetPropsPassthrough[] = {
     @kIOHIDMaxReportBufferCountKey,
     @kIOHIDReportBufferEntrySizeKey,
@@ -472,6 +482,7 @@ exit:
 
     hidAnalyticsEvent[@"TimeSinceLaunch"] = @(launchTime);
 
+#ifndef DARLING
     IOReturn gpStatus = kIOReturnSuccess;
     gpStatus = IOHIDAnalyticsGetConsoleModeStatus(^(bool consoleMode){
         hidAnalyticsEvent[@"ConsoleModeEnabled"] = @(consoleMode);
@@ -487,6 +498,10 @@ exit:
             return hidAnalyticsEvent;
         });
     }
+#else
+    (void)regID;
+    hidAnalyticsEvent[@"ConsoleModeEnabled"] = @(NO);
+#endif
 
     _protectedEvent = hidAnalyticsEvent;
     

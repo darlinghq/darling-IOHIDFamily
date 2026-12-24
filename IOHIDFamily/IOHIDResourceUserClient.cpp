@@ -42,54 +42,70 @@ enum {
 
 #include "IOHIDResourceUserClient.h"
 #include <libkern/OSAtomic.h>
+#include <libkern/c++/OSValueObject.h>
 #include "IOHIDDebug.h"
 #include "IOHIDPrivateKeys.h"
+#include "IOHIDFamilyPrivate.h"
 #include "IOHIDFamilyTrace.h"
-
-#define kHIDClientTimeoutUS     1000000ULL
 
 #define kHIDQueueSize           16384
 
 #define kMaxQueueReportSize     4 * 1024 // 4k. This size already works.
 
-#define super IOUserClient
+#define super IOUserClient2022
 
 
-OSDefineMetaClassAndStructors( IOHIDResourceDeviceUserClient, IOUserClient )
+OSDefineMetaClassAndStructors(IOHIDResourceDeviceUserClient, IOUserClient2022)
+
+typedef struct {
+    IOReturn             ret;
+    IOMemoryDescriptor * descriptor;
+    u_int64_t            token;
+    IOHIDCompletion      completion;
+    AbsoluteTime         deadline;
+} __ReportResult;
+
+OSDefineValueObjectForDependentType(__ReportResult)
 
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 // IOHIDResourceDeviceUserClient::_methods
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
-const IOExternalMethodDispatch IOHIDResourceDeviceUserClient::_methods[kIOHIDResourceDeviceUserClientMethodCount] = {
+const IOExternalMethodDispatch2022 IOHIDResourceDeviceUserClient::_methods[kIOHIDResourceDeviceUserClientMethodCount] = {
     {   // kIOHIDResourceDeviceUserClientMethodCreate
         (IOExternalMethodAction) &IOHIDResourceDeviceUserClient::_createDevice,
         1, kIOUCVariableStructureSize, /* 1 struct input : the report descriptor */
-        0, 0
+        0, 0,
+        false
     },
     {   // kIOHIDResourceDeviceUserClientMethodTerminate
         (IOExternalMethodAction) &IOHIDResourceDeviceUserClient::_terminateDevice,
         0, 0,
-        0, 0
+        0, 0,
+        false
     },
     {   // kIOHIDResourceDeviceUserClientMethodHandleReport
         (IOExternalMethodAction) &IOHIDResourceDeviceUserClient::_handleReport,
         1, kIOUCVariableStructureSize, /* 1 struct input : the buffer */
-        0, 0
+        0, 0,
+        true
     },
     {   // kIOHIDResourceDeviceUserClientMethodPostReportResult
         (IOExternalMethodAction) &IOHIDResourceDeviceUserClient::_postReportResult,
         kIOHIDResourceUserClientResponseIndexCount, kIOUCVariableStructureSize, /* 1 scalar input: the result, 1 struct input : the buffer */
-        0, 0
+        0, 0,
+        false
     },
     {   // kIOHIDResourceDeviceUserClientMethodRegisterService
         (IOExternalMethodAction) &IOHIDResourceDeviceUserClient::_registerService,
         0, 0,
-        0, 0
+        0, 0,
+        false
     },
     { // kIOHIDResourceDeviceUserClientMethodReleaseToken
         (IOExternalMethodAction) &IOHIDResourceDeviceUserClient::_releaseToken,
         1, 0,
         0, 0,
+        false
     },
 };
 
@@ -103,7 +119,7 @@ bool IOHIDResourceDeviceUserClient::initWithTask(task_t owningTask, void * secur
     bool result = false;
     OSObject* entitlement = NULL;
     
-    require_action(super::initWithTask(owningTask, security_id, type), exit, HIDLogError("failed"));
+    __Require_Action(super::initWithTask(owningTask, security_id, type), exit, HIDLogError("failed"));
     
     entitlement = copyClientEntitlement(owningTask, kIOHIDManagerUserAccessUserDeviceEntitlement);
     if (entitlement) {
@@ -133,7 +149,7 @@ bool IOHIDResourceDeviceUserClient::initWithTask(task_t owningTask, void * secur
     }
     
     _pending            = OSSet::withCapacity(4);
-    _maxClientTimeoutUS = kHIDClientTimeoutUS;
+    _maxClientTimeoutUS = kIOHIDDeviceDefaultAsyncRequestTimeout * 1000;
     _owningTask = owningTask;
     _overSizedReports = OSArray::withCapacity(2);
 
@@ -151,25 +167,30 @@ bool IOHIDResourceDeviceUserClient::start(IOService * provider)
     OSSerializer *debugSerializer = NULL;
     
     _owner = OSDynamicCast(IOHIDResource, provider);
-    require_action(_owner, exit, result=false);
+    __Require_Action(_owner, exit, result=false);
     _owner->retain();
     
-    require_action(super::start(provider), exit, result=false);
+    __Require_Action(super::start(provider), exit, result=false);
     
     workLoop = getWorkLoop();
-    require_action(workLoop, exit, result=false);
+    __Require_Action(workLoop, exit, result=false);
     
-    _createDeviceTimer = IOTimerEventSource::timerEventSource(this, OSMemberFunctionCast(IOTimerEventSource::Action, this, &IOHIDResourceDeviceUserClient::createAndStartDeviceAsyncCallback));
-    require_action(_createDeviceTimer, exit, result=false);
-    require_noerr_action(workLoop->addEventSource(_createDeviceTimer), exit, result=false);
+    _asyncReportTimer = IOTimerEventSource::timerEventSource(this, OSMemberFunctionCast(IOTimerEventSource::Action, this, &IOHIDResourceDeviceUserClient::setNextAsyncTimeout));
+    __Require_Action(_asyncReportTimer, exit, result=false);
+    __Require_noErr_Action(workLoop->addEventSource(_asyncReportTimer), exit, result=false);
     
     _commandGate = IOCommandGate::commandGate(this);
-    require_action(_commandGate, exit, result=false);
-    require_noerr_action(workLoop->addEventSource(_commandGate), exit, result=false);
+    __Require_Action(_commandGate, exit, result=false);
+    __Require_noErr_Action(workLoop->addEventSource(_commandGate), exit, result=false);
     
     debugSerializer = OSSerializer::forTarget(this, OSMemberFunctionCast(OSSerializerCallback, this, &IOHIDResourceDeviceUserClient::serializeDebugState));
-    require(debugSerializer, exit);
-    setProperty("IOHIDUserDeviceDebugState", debugSerializer);
+    __Require(debugSerializer, exit);
+
+    setProperty("IOHIDUserDeviceDebugState",                              debugSerializer);
+    setProperty(kIOUserClientDefaultLockingKey,                           kOSBooleanTrue);
+    setProperty(kIOUserClientDefaultLockingSetPropertiesKey,              kOSBooleanTrue);
+    setProperty(kIOUserClientDefaultLockingSingleThreadExternalMethodKey, kOSBooleanFalse);
+    setProperty(kIOUserClientEntitlementsKey,                             kOSBooleanFalse);
     
     result = true;
     
@@ -191,11 +212,11 @@ void IOHIDResourceDeviceUserClient::stop(IOService * provider)
 {
     IOWorkLoop * workLoop = getWorkLoop();
     
-    require(workLoop, exit);
+    __Require(workLoop, exit);
     
-    if ( _createDeviceTimer ) {
-        _createDeviceTimer->cancelTimeout();
-        workLoop->removeEventSource(_createDeviceTimer);
+    if (_asyncReportTimer) {
+        _asyncReportTimer->cancelTimeout();
+        workLoop->removeEventSource(_asyncReportTimer);
     }
     
     if ( _commandGate ) {
@@ -208,6 +229,8 @@ void IOHIDResourceDeviceUserClient::stop(IOService * provider)
     _port = MACH_PORT_NULL;
 
 exit:
+    OSSafeReleaseNULL(_device);
+
     super::stop(provider);
 }
 
@@ -223,11 +246,8 @@ void IOHIDResourceDeviceUserClient::free()
         _commandGate->release();
     }
 
-    if ( _createDeviceTimer )
-        _createDeviceTimer->release();
-    
-    if ( _device )
-        _device->release();
+    if ( _asyncReportTimer )
+        _asyncReportTimer->release();
     
     if (_pending) {
         _pending->release();
@@ -252,7 +272,7 @@ IOReturn IOHIDResourceDeviceUserClient::registerNotificationPort(mach_port_t por
 {
     IOReturn result;
     
-    require_action(!isInactive(), exit, result=kIOReturnOffline);
+    __Require_Action(!isInactive(), exit, result=kIOReturnOffline);
     
     result = _commandGate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &IOHIDResourceDeviceUserClient::registerNotificationPortGated), port);
     
@@ -266,18 +286,26 @@ exit:
 IOReturn IOHIDResourceDeviceUserClient::registerNotificationPortGated(mach_port_t port)
 {
     IOReturn result;
+    bool skipCleanup = false;
     
-    require_action(!isInactive(), exit, result=kIOReturnOffline);
-    require_action(_queue, exit, result=kIOReturnError);
+    __Require_Action(!isInactive(), exit, result=kIOReturnOffline);
+    __Require_Action(_queue, exit, result=kIOReturnError);
 
     releaseNotificationPort (_port);
     
     _port = port;
     _queue->setNotificationPort(port);
+
+#if DEVELOPMENT || KASAN
+    // To support testing for 154632669, do not cleanup pending reports when user client removes its
+    // notification port upon cancellation. This will delay full termination until all reports
+    // complete (i.e., timeout).
+    skipCleanup = _properties->getObject("test-hook-154632669") == kOSBooleanTrue;
+#endif
     
     // 43101337 clear pending reports when our port is cleared, otherwise we will
     // wait until the timeout occurs, which could be a very long time.
-    if (!_port && _commandGate) {
+    if (!_port && _commandGate && !skipCleanup) {
         cleanupPendingReports();
     }
     
@@ -295,7 +323,7 @@ IOReturn IOHIDResourceDeviceUserClient::clientMemoryForType(UInt32 type __unused
 {
     IOReturn result;
     
-    require_action(!isInactive(), exit, result=kIOReturnOffline);
+    __Require_Action(!isInactive(), exit, result=kIOReturnOffline);
 
     result = _commandGate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &IOHIDResourceDeviceUserClient::clientMemoryForTypeGated), options, memory);
     
@@ -311,16 +339,16 @@ IOReturn IOHIDResourceDeviceUserClient::clientMemoryForTypeGated(IOOptionBits * 
     IOReturn ret;
     IOMemoryDescriptor * memoryToShare = NULL;
     
-    require_action(!isInactive(), exit, ret=kIOReturnOffline);
+    __Require_Action(!isInactive(), exit, ret=kIOReturnOffline);
     
     if ( !_queue ) {
         _queue = IOHIDResourceQueue::withCapacity(this, kHIDQueueSize);
     }
     
-    require_action(_queue, exit, ret = kIOReturnNoMemory);
+    __Require_Action(_queue, exit, ret = kIOReturnNoMemory);
     
     memoryToShare = _queue->getMemoryDescriptor();
-    require_action(memoryToShare, exit, ret = kIOReturnNoMemory);
+    __Require_Action(memoryToShare, exit, ret = kIOReturnNoMemory);
 
     memoryToShare->retain();
 
@@ -336,41 +364,27 @@ exit:
 //----------------------------------------------------------------------------------------------------
 // IOHIDResourceDeviceUserClient::externalMethod
 //----------------------------------------------------------------------------------------------------
-IOReturn IOHIDResourceDeviceUserClient::externalMethod(
-                                            uint32_t                    selector, 
-                                            IOExternalMethodArguments * arguments,
-                                            IOExternalMethodDispatch *  dispatch, 
-                                            OSObject *                  target, 
-                                            void *                      reference)
+IOReturn IOHIDResourceDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumentsOpaque * args)
 {
-    ExternalMethodGatedArguments gatedArguments = {selector, arguments, dispatch, target, reference};
+    ExternalMethodGatedArguments gatedArguments = {selector, args};
     IOReturn result;
-    
-    require_action(!isInactive(), exit, result=kIOReturnOffline);
-    
+
     result = _commandGate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &IOHIDResourceDeviceUserClient::externalMethodGated), &gatedArguments);
-    
-exit:
+
     return result;
 }
 
 //----------------------------------------------------------------------------------------------------
 // IOHIDResourceDeviceUserClient::externalMethodGated
 //----------------------------------------------------------------------------------------------------
-IOReturn IOHIDResourceDeviceUserClient::externalMethodGated(ExternalMethodGatedArguments *arguments)
+IOReturn IOHIDResourceDeviceUserClient::externalMethodGated(ExternalMethodGatedArguments * arguments)
 {
-    IOReturn result;
-    
-    require_action(!isInactive(), exit, result=kIOReturnOffline);
+    IOReturn result = kIOReturnOffline;
 
-    require_action(arguments->selector < (uint32_t) kIOHIDResourceDeviceUserClientMethodCount, exit, result=kIOReturnBadArgument);
+    __Require(!isInactive(), exit);
 
-    arguments->dispatch = (IOExternalMethodDispatch *) &_methods[arguments->selector];
-    if (!arguments->target)
-        arguments->target = this;
-    
-    result = super::externalMethod(arguments->selector, arguments->arguments, arguments->dispatch, arguments->target, arguments->reference);
-    
+    result = dispatchExternalMethod(arguments->selector, arguments->arguments, _methods, sizeof(_methods) / sizeof(_methods[0]), this, NULL);
+
 exit:
     return result;
 }
@@ -388,9 +402,11 @@ IOMemoryDescriptor * IOHIDResourceDeviceUserClient::createMemoryDescriptorFromIn
         
         report = IOBufferMemoryDescriptor::withCapacity(length, kIODirectionOut);
         
-        arguments->structureInputDescriptor->prepare();
-        arguments->structureInputDescriptor->readBytes(0, report->getBytesNoCopy(), length);
-        arguments->structureInputDescriptor->complete();
+        if(report) {
+            arguments->structureInputDescriptor->prepare();
+            arguments->structureInputDescriptor->readBytes(0, report->getBytesNoCopy(), length);
+            arguments->structureInputDescriptor->complete();
+        }
     } else {
         report = IOBufferMemoryDescriptor::withBytes(arguments->structureInput, arguments->structureInputSize, kIODirectionOut);
     }
@@ -424,19 +440,18 @@ IOReturn IOHIDResourceDeviceUserClient::createAndStartDevice()
     IOReturn    result;
     OSNumber *  number = NULL;
     
-    require_action(_device==NULL, exit, result=kIOReturnInternalError);
+    __Require_Action(_device==NULL, exit, result=kIOReturnInternalError);
     
     number = OSDynamicCast(OSNumber, _properties->getObject(kIOHIDRequestTimeoutKey));
-    if ( number )
-        _maxClientTimeoutUS = number->unsigned32BitValue();
+    _maxClientTimeoutUS = number && number->unsigned32BitValue() >= kIOHIDDeviceMinAsyncRequestTimeout * 1000 && number->unsigned32BitValue() <= kIOHIDDeviceMaxAsyncRequestTimeout * 1000 ? number->unsigned32BitValue() : _maxClientTimeoutUS;
 
     // If after all the unwrapping we have a dictionary, let's create the device
     _device = IOHIDUserDevice::withProperties(_properties);
-    require_action(_device, exit, result=kIOReturnNoResources);
+    __Require_Action(_device, exit, result=kIOReturnNoResources);
     
-    require_action(_device->attach(this), exit, result=kIOReturnInternalError);
+    __Require_Action(_device->attach(this), exit, result=kIOReturnInternalError);
     
-    require_action(_device->start(this), exit, _device->detach(this); result=kIOReturnInternalError);
+    __Require_Action(_device->start(this), exit, _device->detach(this); result=kIOReturnInternalError);
     
     result = kIOReturnSuccess;
     
@@ -450,23 +465,6 @@ exit:
 }
 
 //----------------------------------------------------------------------------------------------------
-// IOHIDResourceDeviceUserClient::createAndStartDeviceAsyncCallback
-//----------------------------------------------------------------------------------------------------
-void IOHIDResourceDeviceUserClient::createAndStartDeviceAsyncCallback()
-{
-    createAndStartDevice();
-}
-
-//----------------------------------------------------------------------------------------------------
-// IOHIDResourceDeviceUserClient::createAndStartDeviceAsync
-//----------------------------------------------------------------------------------------------------
-IOReturn IOHIDResourceDeviceUserClient::createAndStartDeviceAsync()
-{
-    _createDeviceTimer->setTimeoutMS(0);
-    return kIOReturnSuccess;
-}
-
-//----------------------------------------------------------------------------------------------------
 // IOHIDResourceDeviceUserClient::createDevice
 //----------------------------------------------------------------------------------------------------
 IOReturn IOHIDResourceDeviceUserClient::createDevice(IOExternalMethodArguments * arguments)
@@ -477,52 +475,54 @@ IOReturn IOHIDResourceDeviceUserClient::createDevice(IOExternalMethodArguments *
     OSObject *              object              = NULL;
     IOReturn                result;
     // Report descriptor is static and thus can only be set on creation
-    require_action(_device==NULL, exit, result=kIOReturnInternalError);
+    __Require_Action(_device==NULL, exit, result=kIOReturnInternalError);
     
     // Let's deal with our device properties from data
     propertiesDesc = createMemoryDescriptorFromInputArguments(arguments);
-    require_action(propertiesDesc, exit, result=kIOReturnNoMemory);
+    __Require_Action(propertiesDesc, exit, result=kIOReturnNoMemory);
     
     propertiesLength = propertiesDesc->getLength();
-    require_action(propertiesLength, exit, result=kIOReturnNoResources);
+    __Require_Action(propertiesLength, exit, result=kIOReturnNoResources);
     
-    propertiesData = IOMalloc(propertiesLength);
-    require_action(propertiesData, exit, result=kIOReturnNoMemory);
+    propertiesData = IOMallocData(propertiesLength);
+    __Require_Action(propertiesData, exit, result=kIOReturnNoMemory);
     
     result = propertiesDesc->prepare();
-    require_noerr(result, exit);
+    __Require_noErr(result, exit);
     propertiesDesc->readBytes(0, propertiesData, propertiesLength);
     propertiesDesc->complete();
     
-    require_action(strnlen((const char *) propertiesData, propertiesLength) < propertiesLength, exit, result=kIOReturnInternalError);
+    __Require_Action(strnlen((const char *) propertiesData, propertiesLength) < propertiesLength, exit, result=kIOReturnInternalError);
 
     object = OSUnserializeXML((const char *)propertiesData, propertiesLength);
-    require_action(object, exit, result=kIOReturnInternalError);
+    __Require_Action(object, exit, result=kIOReturnInternalError ; HIDServiceLogError("OSUnserializeXML:NULL"););
     
     OSSafeReleaseNULL(_properties);
     
     _properties = OSDynamicCast(OSDictionary, object);
-    require_action(_properties, exit, result=kIOReturnNoMemory);
+    __Require_Action(_properties, exit, result=kIOReturnInternalError ; HIDServiceLogError("properties is not OSDictionary"));
     _properties->retain();
     
-    if (_properties->getObject(kIOUserClientClassKey) ||
-        _properties->getObject(kIOClassKey) ||
-        _properties->getObject(kIOProviderClassKey) ||
-        _properties->getObject(kIOKitDebugKey)) {
+    if (IsIOHIDRestrictedIOKitPropertyDictionary(_properties)) {
         result = kIOReturnBadArgument;
         goto exit;
     }
     
     // add privilege entitlements
-    _properties->setObject("Privileged", _privileged ? kOSBooleanTrue : kOSBooleanFalse);
+    _properties->setObject(kIOHIDDevicePrivilegedKey, _privileged ? kOSBooleanTrue : kOSBooleanFalse);
     
     if (arguments->scalarInput[0] & kIOHIDUserDeviceCreateOptionStartWhenScheduled) {
         _properties->setObject(kIOHIDRegisterServiceKey, kOSBooleanFalse);
     }
+
+    _asyncSupport = true;
+#if DEVELOPMENT || KASAN
+    _asyncSupport = _properties->getObject("AsyncSupport") != kOSBooleanFalse;
+#endif
     
     result = createAndStartDevice();
     
-    require_noerr(result, exit);
+    __Require_noErr(result, exit);
 
 exit:
     
@@ -530,7 +530,7 @@ exit:
         object->release();
     
     if ( propertiesData && propertiesLength )
-        IOFree(propertiesData, propertiesLength);
+        IOFreeData(propertiesData, propertiesLength);
 
     if ( propertiesDesc )
         propertiesDesc->release();
@@ -562,7 +562,7 @@ void IOHIDResourceDeviceUserClient::ReportComplete(void *param, IOReturn res, UI
     args[0] = 0;
     
     sendAsyncResult64(pb->fAsyncRef, res, args, 0);
-    IOFree(pb, sizeof(*pb));
+    IOFreeType(pb, IOHIDResourceDeviceUserClientAsyncParamBlock);
     
     release();
 }
@@ -601,8 +601,7 @@ IOReturn IOHIDResourceDeviceUserClient::handleReport(IOExternalMethodArguments *
     } else {
         IOHIDCompletion tap;
         
-        IOHIDResourceDeviceUserClientAsyncParamBlock *pb =
-        (IOHIDResourceDeviceUserClientAsyncParamBlock *)IOMalloc(sizeof(IOHIDResourceDeviceUserClientAsyncParamBlock));
+        IOHIDResourceDeviceUserClientAsyncParamBlock *pb = IOMallocType(IOHIDResourceDeviceUserClientAsyncParamBlock);
         
         if (!pb) {
             report->release();
@@ -623,7 +622,7 @@ IOReturn IOHIDResourceDeviceUserClient::handleReport(IOExternalMethodArguments *
         report->release();
         
         if (ret != kIOReturnSuccess) {
-            IOFree(pb, sizeof(*pb));
+            IOFreeType(pb, IOHIDResourceDeviceUserClientAsyncParamBlock);
             release();
         }
     }
@@ -641,21 +640,21 @@ IOReturn IOHIDResourceDeviceUserClient::_handleReport(IOHIDResourceDeviceUserCli
     return target->handleReport(arguments);
 }
 
-typedef struct {
-    IOReturn                ret;
-    IOMemoryDescriptor *    descriptor;
-    u_int64_t               token;
-} __ReportResult;
-
 //----------------------------------------------------------------------------------------------------
 // IOHIDResourceDeviceUserClient::getReport
 //----------------------------------------------------------------------------------------------------
 IOReturn IOHIDResourceDeviceUserClient::getReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options)
 {
-    ReportGatedArguments    arguments   = {report, reportType, options};
+    return getReport(report, reportType, options, 0);
+}
+
+IOReturn IOHIDResourceDeviceUserClient::getReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options, UInt32 completionTimeout, IOHIDCompletion * completion)
+{
+    ReportGatedArguments    arguments   = {report, reportType, options, completionTimeout, completion};
     IOReturn                result;
     
-    require_action(!isInactive(), exit, result=kIOReturnOffline);
+    __Require_Action(!isInactive(), exit, result=kIOReturnOffline);
+    __Require_Action(!completion || _asyncSupport, exit, result = kIOReturnUnsupported);
 
     result = _commandGate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &IOHIDResourceDeviceUserClient::getReportGated), &arguments);
 exit:
@@ -669,33 +668,41 @@ IOReturn IOHIDResourceDeviceUserClient::getReportGated(ReportGatedArguments * ar
 {
     IOHIDResourceDataQueueHeader    header;
     __ReportResult                  result;
-    AbsoluteTime                    ts;
-    IOReturn                        ret;
-    OSData *                        retData = NULL;
+    IOReturn                        ret = kIOReturnSuccess;
+    OSValueObject<__ReportResult> * retData = NULL;
+    bool                            async = arguments->completion && arguments->completion->action;
     
-    require_action(!isInactive() && !_suspended, exit, ret=kIOReturnOffline);
-    
+    __Require_Action(!isInactive() && !_suspended, exit, ret=kIOReturnOffline);
+
+    arguments->completionTimeout = async && arguments->completionTimeout >= kIOHIDDeviceMinAsyncRequestTimeout && arguments->completionTimeout <= kIOHIDDeviceMaxAsyncRequestTimeout ? arguments->completionTimeout * 1000 : _maxClientTimeoutUS;
+    clock_interval_to_deadline(arguments->completionTimeout, kMicrosecondScale, &result.deadline);
+
+    result.ret        = kIOReturnError;
     result.descriptor = arguments->report;
     result.token      = _tokenIndex++;
-    
-    retData = OSData::withBytesNoCopy(&result, sizeof(__ReportResult));
-    require_action(retData, exit, ret=kIOReturnNoMemory);
+    result.completion = async ? *arguments->completion : (IOHIDCompletion){NULL, NULL, NULL};
+
+    retData = OSValueObject<__ReportResult>::withValue(result);
+
+    __Require_Action(retData, exit, ret=kIOReturnNoMemory);
     
     header.direction   = kIOHIDResourceReportDirectionIn;
     header.type        = arguments->reportType;
-    header.reportID    = arguments->options&0xff;
+    header.reportID    = arguments->options & 0xff;
     header.length      = (uint32_t)arguments->report->getLength();
     header.token       = result.token;
     header.reportFlags = 0;
 
     _pending->setObject(retData);
+    if (result.descriptor) {
+        result.descriptor->retain();
+    }
     
-    require_action(_queue, exit, ret = kIOReturnNotReady); // client has not mapped memory
-    require_action(_port, exit, ret = kIOReturnOffline); // client has not registered a port
+    __Require_Action(_queue, exit, ret = kIOReturnNotReady); // client has not mapped memory
+    __Require_Action(_port, exit, ret = kIOReturnOffline); // client has not registered a port
     
     _getReportCount++;
-    
-    require_action(_queue->enqueueReport(&header), exit, {
+    __Require_Action(_queue->enqueueReport(&header), exit, {
         HIDLogInfo("0x%llx: IOHIDUserDevice getReport enqueue failed.\n", getRegistryEntryID());
         ret = kIOReturnNoMemory;
         _getReportDroppedCount++;
@@ -703,32 +710,37 @@ IOReturn IOHIDResourceDeviceUserClient::getReportGated(ReportGatedArguments * ar
         _queue->sendDataAvailableNotification();
         IOHID_DEBUG(kIOHIDDebugCode_HIDUserDeviceEnqueueFail, mach_continuous_time(), 0, 0, 0);
     });
-    
-    // if we successfully enqueue, let's sleep till we get a result from postReportResult
-    clock_interval_to_deadline(_maxClientTimeoutUS, kMicrosecondScale, &ts);
-    
-    switch ( _commandGate->commandSleep(retData, ts, THREAD_ABORTSAFE) ) {
-        case THREAD_AWAKENED:
-            ret = result.ret;
-            _getReportCompletedCount++;
-            break;
-        case THREAD_TIMED_OUT:
-            HIDLogError("0x%llx: IOHIDUserDevice getReport thread timed out.\n", getRegistryEntryID());
-            ret = kIOReturnTimeout;
-            _getReportTimeoutCount++;
-            break;
-        default:
-            ret = kIOReturnError;
-            break;
+
+    if (async) {
+        setNextAsyncTimeout();
+        _outstandingAsyncCount++;
+    } else {
+        const __ReportResult& resultRef = retData->getRef();
+        switch (_commandGate->commandSleep(retData, resultRef.deadline, THREAD_ABORTSAFE)) {
+            case THREAD_AWAKENED:
+                ret = resultRef.ret;
+                _getReportCompletedCount++;
+                break;
+            case THREAD_TIMED_OUT:
+                HIDLogError("0x%llx: IOHIDUserDevice getReport thread timed out.\n", getRegistryEntryID());
+                ret = kIOReturnTimeout;
+                _getReportTimeoutCount++;
+                break;
+            default:
+                ret = kIOReturnError;
+                break;
+        }
     }
     
 exit:
-    if ( retData ) {
+    if (retData && (!async || ret)) {
         _pending->removeObject(retData);
-        _commandGate->commandWakeup(&_pending);
-        retData->release();
+        OSSafeReleaseNULL(result.descriptor);
+        if (!async) {
+            _commandGate->commandWakeup(&_pending);
+        }
     }
-    
+    OSSafeReleaseNULL(retData);
     return ret;
 }
 
@@ -737,10 +749,16 @@ exit:
 //----------------------------------------------------------------------------------------------------
 IOReturn IOHIDResourceDeviceUserClient::setReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options)
 {
-    ReportGatedArguments    arguments={report, reportType, options};
+    return setReport(report, reportType, options, 0);
+}
+
+IOReturn IOHIDResourceDeviceUserClient::setReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options, UInt32 completionTimeout, IOHIDCompletion * completion)
+{
+    ReportGatedArguments    arguments={report, reportType, options, completionTimeout, completion};
     IOReturn                result;
     
-    require_action(!isInactive(), exit, result=kIOReturnOffline);
+    __Require_Action(!isInactive(), exit, result=kIOReturnOffline);
+    __Require_Action(!completion || _asyncSupport, exit, result = kIOReturnUnsupported);
     
     result = _commandGate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &IOHIDResourceDeviceUserClient::setReportGated), &arguments);
 exit:
@@ -754,39 +772,41 @@ IOReturn IOHIDResourceDeviceUserClient::setReportGated(ReportGatedArguments * ar
 {
     IOHIDResourceDataQueueHeader    header;
     __ReportResult                  result;
-    AbsoluteTime                    ts;
-    IOReturn                        ret;
-    IOReturn                        threadWakeReason;
-    OSData *                        retData = NULL;
+    IOReturn                        ret = kIOReturnSuccess;
+    OSValueObject<__ReportResult> * retData = NULL;
     IOMemoryDescriptor *            report = arguments->report;
-    bzero(&header, sizeof(header));
+    bool                            async = arguments->completion && arguments->completion->action;
 
-    require_action(!isInactive() && !_suspended, exit, ret=kIOReturnOffline);
+    __Require_Action(!isInactive() && !_suspended, exit, ret = kIOReturnOffline);
+    
+    arguments->completionTimeout = async && arguments->completionTimeout >= kIOHIDDeviceMinAsyncRequestTimeout && arguments->completionTimeout <= kIOHIDDeviceMaxAsyncRequestTimeout ? arguments->completionTimeout * 1000 : _maxClientTimeoutUS;
+    clock_interval_to_deadline(arguments->completionTimeout, kMicrosecondScale, &result.deadline);
 
-    bzero(&result, sizeof(result));
-    
-    result.token       = _tokenIndex++;
-    
-    retData = OSData::withBytesNoCopy(&result, sizeof(result));
-    require_action(retData, exit, ret=kIOReturnNoMemory);
+    result.ret        = kIOReturnError;
+    result.descriptor = NULL;
+    result.token      = _tokenIndex++;
+    result.completion = async ? *arguments->completion : (IOHIDCompletion){NULL, NULL, NULL};
+
+    retData = OSValueObject<__ReportResult>::withValue(result);
+
+    __Require_Action(retData, exit, ret = kIOReturnNoMemory);
     
     header.direction   = kIOHIDResourceReportDirectionOut;
     header.type        = arguments->reportType;
-    header.reportID    = arguments->options&0xff;
+    header.reportID    = arguments->options & 0xff;
     header.length      = (uint32_t)report->getLength();
     header.token       = result.token;
     header.reportFlags = 0;
 
     _pending->setObject(retData);
     
-    require_action(_queue, exit, ret = kIOReturnNotReady); // client has not mapped memory
-    require_action(_port, exit, ret = kIOReturnOffline); // client has not registered a port
+    __Require_Action(_queue, exit, ret = kIOReturnNotReady); // client has not mapped memory
+    __Require_Action(_port, exit, ret = kIOReturnOffline); // client has not registered a port
     
     _setReportCount++;
 
     if (report->getLength() > kMaxQueueReportSize) {
         bool status;
-        header.reportFlags |= kIOHIDResourceOOBReport;
         IOMemoryMap *overSizedReportMap = report->createMappingInTask(_owningTask, 0, kIOMapAnywhere | kIOMapReadOnly);
         if (!overSizedReportMap) {
             HIDLogError("Could not create large report mapping.");
@@ -800,15 +820,16 @@ IOReturn IOHIDResourceDeviceUserClient::setReportGated(ReportGatedArguments * ar
             ret = kIOReturnNoMemory;
             goto exit;
         }
-        IOHIDResourceOOBReportInfo reportInfo = {(mach_vm_address_t)overSizedReportMap->getAddress(), (uint32_t)overSizedReportMap->getLength()};
+        IOHIDResourceOOBReportInfo reportInfo = {(user_addr_t)overSizedReportMap->getAddress(), (uint32_t)overSizedReportMap->getLength()};
 
         // Assigning a buffer here is overkill, but we want to keep the same interface for the enqueue reports.
         report = IOBufferMemoryDescriptor::withBytes(&reportInfo, sizeof(IOHIDResourceOOBReportInfo), kIODirectionInOut);
+        header.reportFlags |= kIOHIDResourceOOBReport;
         header.length = (uint32_t)report->getLength();
         HIDLogDebug("Created OOB report data: %#llx(%d)", (uint64_t)reportInfo.token, (uint32_t)reportInfo.length);
     }
 
-    require_action(_queue->enqueueReport(&header, report), exit, {
+    __Require_Action(_queue->enqueueReport(&header, report), exit, {
         HIDLogInfo("0x%llx: IOHIDUserDevice setReport enqueue failed.\n", getRegistryEntryID());
         ret = kIOReturnNoMemory;
         _setReportDroppedCount++;
@@ -817,32 +838,35 @@ IOReturn IOHIDResourceDeviceUserClient::setReportGated(ReportGatedArguments * ar
         IOHID_DEBUG(kIOHIDDebugCode_HIDUserDeviceEnqueueFail, mach_continuous_time(), 0, 0, 0);
     });
 
-    // if we successfully enqueue, let's sleep till we get a result from postReportResult
-    clock_interval_to_deadline(_maxClientTimeoutUS, kMicrosecondScale, (uint64_t *)&ts);
-
-    threadWakeReason = _commandGate->commandSleep(retData, ts, THREAD_ABORTSAFE);
-    switch ( threadWakeReason ) {
-        case THREAD_AWAKENED:
-            ret = result.ret;
-            _setReportCompletedCount++;
-            break;
-        case THREAD_TIMED_OUT:
-            HIDLogError("0x%llx: IOHIDUserDevice setReport thread timed out.\n", getRegistryEntryID());
-            ret = kIOReturnTimeout;
-            _setReportTimeoutCount++;
-            break;
-        default:
-            HIDLogError("%#llx: IOHIDUserDevice setReport thread aborted. (%#x)", getRegistryEntryID(), threadWakeReason);
-            ret = kIOReturnError;
-            break;
+    if (async) {
+        setNextAsyncTimeout();
+        _outstandingAsyncCount++;
+    } else {
+        const __ReportResult& resultRef = retData->getRef();
+        switch (_commandGate->commandSleep(retData, resultRef.deadline, THREAD_ABORTSAFE)) {
+            case THREAD_AWAKENED:
+                ret = resultRef.ret;
+                _setReportCompletedCount++;
+                break;
+            case THREAD_TIMED_OUT:
+                HIDLogError("0x%llx: IOHIDUserDevice setReport thread timed out.\n", getRegistryEntryID());
+                ret = kIOReturnTimeout;
+                _setReportTimeoutCount++;
+                break;
+            default:
+                ret = kIOReturnError;
+                break;
+        }
     }
 
 exit:
-    if ( retData ) {
+    if (retData && (!async || ret)) {
         _pending->removeObject(retData);
-        _commandGate->commandWakeup(&_pending);
-        retData->release();
+        if (!async) {
+            _commandGate->commandWakeup(&_pending);
+        }
     }
+    OSSafeReleaseNULL(retData);
 
     if (header.reportFlags & kIOHIDResourceOOBReport) {
         report->release();
@@ -856,22 +880,24 @@ exit:
 //----------------------------------------------------------------------------------------------------
 IOReturn IOHIDResourceDeviceUserClient::postReportResult(IOExternalMethodArguments * arguments)
 {
-    OSObject * object = NULL;
-    IOReturn result = kIOReturnNotFound;
-    IOByteCount descriptorLength = 0;
-    IOMemoryDescriptor * reportDescriptor = NULL;
-    IOMemoryMap * reportMap = NULL;
+    __block OSObject * target = NULL;
+    __block IOReturn result = kIOReturnNotFound;
+    __block IOByteCount descriptorLength = 0;
+    __block __ReportResult * pResult = NULL;
     
     u_int64_t token = (u_int64_t)arguments->scalarInput[kIOHIDResourceUserClientResponseIndexToken];
-
-    OSCollectionIterator * iterator = OSCollectionIterator::withCollection(_pending);
-    require_action(iterator, exit, result = kIOReturnNoMemory);
     
-    while ( (object = iterator->getNextObject()) ) {
-        __ReportResult * pResult = (__ReportResult*)((OSData*)object)->getBytesNoCopy();
+    _pending->iterateObjects(^bool(OSObject * object) {
+        IOMemoryDescriptor * reportDescriptor = NULL;
+        IOMemoryMap * reportMap = NULL;
 
-        if (pResult->token != token)
-            continue;
+        pResult = (__ReportResult*)((OSValueObject<__ReportResult>*)object)->getBytesNoCopy();
+
+        if (pResult->token != token) {
+            pResult = NULL;
+            return false;
+        }
+        target = object;
 
         if ( pResult->descriptor && arguments->structureInputDescriptor ){
             // response > 4K, we got a memory descriptor from the response.
@@ -881,20 +907,18 @@ IOReturn IOHIDResourceDeviceUserClient::postReportResult(IOExternalMethodArgumen
 
             if (descriptorLength < arguments->structureInputDescriptor->getLength()) {
                 pResult->ret = kIOReturnOverrun;
-                _commandGate->commandWakeup(object);
                 result = kIOReturnOverrun;
                 HIDLogError("Invalid report length expected : %d got : %d",(int)descriptorLength, (int)arguments->structureInputSize);
-                break;
+                return true;
             }
             // Map result into kernel task
             reportDescriptor = arguments->structureInputDescriptor;
             reportMap = reportDescriptor->map(kIOMapReadOnly);
             if (!reportMap) {
                 pResult->ret = kIOReturnNoMemory;
-                _commandGate->commandWakeup(object);
                 result = kIOReturnNoMemory;
                 HIDLogError("Failed to map report, could not copy results of get report.");
-                break;
+                return true;
             }
 
             pResult->descriptor->writeBytes(0, (void*)reportMap->getVirtualAddress(), reportDescriptor->getLength());
@@ -913,10 +937,9 @@ IOReturn IOHIDResourceDeviceUserClient::postReportResult(IOExternalMethodArgumen
 
             if (descriptorLength < arguments->structureInputSize) {
                 pResult->ret = kIOReturnOverrun;
-                _commandGate->commandWakeup(object);
                 result = kIOReturnOverrun;
                 HIDLogError("Invalid report length expected : %d got : %d",(int)descriptorLength, (int)arguments->structureInputSize);
-                break;
+                return true;
             }
         
             pResult->descriptor->writeBytes(0, arguments->structureInput, arguments->structureInputSize);
@@ -925,20 +948,26 @@ IOReturn IOHIDResourceDeviceUserClient::postReportResult(IOExternalMethodArgumen
             IOBufferMemoryDescriptor * buffer = OSDynamicCast(IOBufferMemoryDescriptor, pResult->descriptor);
             if (buffer)
                 buffer->setLength(MIN((vm_size_t)arguments->structureInputSize, buffer->getCapacity()));
-            
         }
         
         pResult->ret = (IOReturn)arguments->scalarInput[kIOHIDResourceUserClientResponseIndexResult];
         
-        _commandGate->commandWakeup(object);
-        
         result = kIOReturnSuccess;
-        break;
-    }
-    
-    iterator->release();
+        return true;
+    });
 
-exit:
+    if (pResult) {
+        if (pResult->completion.action) {
+            pResult->completion.action(pResult->completion.target, pResult->completion.parameter, pResult->ret, (uint32_t)(descriptorLength - (pResult->descriptor ? pResult->descriptor->getLength() : 0)));
+            OSSafeReleaseNULL(pResult->descriptor);
+            _pending->removeObject(target);
+            setNextAsyncTimeout();
+            _outstandingAsyncCount--;
+        } else {
+            _commandGate->commandWakeup(target);
+        }
+    }
+
     return result;
 }
 
@@ -953,30 +982,89 @@ IOReturn IOHIDResourceDeviceUserClient::_postReportResult(IOHIDResourceDeviceUse
 }
 
 //----------------------------------------------------------------------------------------------------
+// IOHIDResourceDeviceUserClient::cleanupAsyncReports
+//----------------------------------------------------------------------------------------------------
+void IOHIDResourceDeviceUserClient::setNextAsyncTimeout()
+{
+    __block AbsoluteTime nextDeadline = UINT64_MAX;
+    OSSet              * set          = OSSet::withSet(_pending);
+    OSSet              * timedOut     = OSSet::withCapacity(set->getCount());
+    __Require_Action(set, exit, HIDLogError("Failed to allocate pending set copy"));
+    __Require_Action(timedOut, exit, HIDLogError("Failed to allocate set for requests that timed out"));
+
+    _asyncReportTimer->cancelTimeout();
+
+    // TODO: Decide if there is a better way to iterate pending. Iterators fail if the collection is modified, and sets do not use indices. Switch to array?
+    set->iterateObjects(^bool(OSObject * object) {
+        __ReportResult * pResult = (__ReportResult*)((OSValueObject<__ReportResult>*)object)->getBytesNoCopy();
+
+        if (!pResult->completion.action) {
+            return false;
+        }
+
+        if (pResult->deadline > mach_absolute_time()) {
+            if (pResult->deadline < nextDeadline) {
+                nextDeadline = pResult->deadline;
+            }
+            return false;
+        }
+
+        timedOut->setObject(object);
+        _pending->removeObject(object);
+        _outstandingAsyncCount--;
+        return false;
+    });
+
+    if (nextDeadline < UINT64_MAX) {
+        _asyncReportTimer->wakeAtTime(nextDeadline);
+    }
+
+    timedOut->iterateObjects(^bool(OSObject *object) {
+        __ReportResult * pResult = (__ReportResult*)((OSValueObject<__ReportResult>*)object)->getBytesNoCopy();
+
+        pResult->completion.action(pResult->completion.target, pResult->completion.parameter, kIOReturnTimeout, pResult->descriptor ? (uint32_t)pResult->descriptor->getLength() : 0);
+        OSSafeReleaseNULL(pResult->descriptor);
+        return false;
+    });
+
+exit:
+    OSSafeReleaseNULL(set);
+    OSSafeReleaseNULL(timedOut);
+    return;
+}
+
+//----------------------------------------------------------------------------------------------------
 // IOHIDResourceDeviceUserClient::cleanupPendingReports
 //----------------------------------------------------------------------------------------------------
 void IOHIDResourceDeviceUserClient::cleanupPendingReports()
 {
-    OSCollectionIterator *  iterator;
-    OSObject *              object;
+    OSSet * set = OSSet::withSet(_pending);
+    __Require_Action(set, exit, HIDLogError("Failed to allocate pending set copy"));
+
+    _asyncReportTimer->cancelTimeout();
     
-    iterator = OSCollectionIterator::withCollection(_pending);
-    if ( !iterator )
-        return;
-    
-    while ( (object = iterator->getNextObject()) ) {
-        __ReportResult * pResult = (__ReportResult*)((OSData*)object)->getBytesNoCopy();
-        
+    set->iterateObjects(^bool(OSObject * object) {
+        __ReportResult * pResult = (__ReportResult*)((OSValueObject<__ReportResult>*)object)->getBytesNoCopy();
+
         pResult->ret = kIOReturnAborted;
-        
-        _commandGate->commandWakeup(object);
-    }
+
+        if (pResult->completion.action) {
+            pResult->completion.action(pResult->completion.target, pResult->completion.parameter, pResult->ret, pResult->descriptor ? (uint32_t)pResult->descriptor->getLength() : 0);
+            OSSafeReleaseNULL(pResult->descriptor);
+            _pending->removeObject(object);
+            _outstandingAsyncCount--;
+        } else {
+            _commandGate->commandWakeup(object);
+        }
+        return false;
+    });
     
-    iterator->release();
-    
-    while ( _pending->getCount() ) {
-        _commandGate->commandSleep(&_pending);
+    while (_pending->getCount()) {
+        _commandGate->commandSleep(&_pending, THREAD_UNINT);
     }
+exit:
+    OSSafeReleaseNULL(set);
+    return;
 }
 
 //----------------------------------------------------------------------------------------------------
@@ -1056,7 +1144,7 @@ IOReturn IOHIDResourceDeviceUserClient::setProperties(OSObject *properties)
 {
     IOReturn ret;
     
-    require_action(!isInactive(), exit, ret = kIOReturnOffline);
+    __Require_Action(!isInactive(), exit, ret = kIOReturnOffline);
     
     ret = _commandGate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &IOHIDResourceDeviceUserClient::setPropertiesGated), properties);
     
@@ -1069,29 +1157,23 @@ IOReturn IOHIDResourceDeviceUserClient::setPropertiesGated(OSObject *properties)
     IOReturn ret = kIOReturnSuccess;
     OSDictionary *propertyDict = NULL;
     OSBoolean *suspend = NULL;
-    
-    propertyDict = OSDynamicCast(OSDictionary, properties);
-    require(propertyDict, exit);
-    
-    suspend = OSDynamicCast(OSBoolean, propertyDict->getObject(kIOHIDUserDeviceSuspendKey));
-    
-    if (suspend) {
+
+    __Require((propertyDict = OSDynamicCast(OSDictionary, properties)), exit);
+
+    if ((suspend = OSDynamicCast(OSBoolean, propertyDict->getObject(kIOHIDUserDeviceSuspendKey)))) {
         _suspended = suspend->getValue();
     } else {
-        require_action(_device, exit, ret = kIOReturnOffline);
+        __Require_Action(_device, exit, ret = kIOReturnOffline);
         
-        OSCollectionIterator *iterator = OSCollectionIterator::withCollection(propertyDict);
-        OSSymbol *key;
-        
-        require(iterator, exit);
-        
-        while ((key = OSDynamicCast(OSSymbol, iterator->getNextObject()))) {
-            _device->setProperty(key, propertyDict->getObject(key));
-        }
-        
-        iterator->release();
+        propertyDict->iterateObjects(^bool(const OSSymbol * key, OSObject * object) {
+            if (IsIOHIDRestrictedIOKitProperty(key)) {
+                return false;
+            }
+            _device->setProperty(key, object);
+            return false;
+        });
     }
-    
+
 exit:
     return ret;
 }
@@ -1111,7 +1193,7 @@ bool IOHIDResourceDeviceUserClient::serializeDebugState(void *ref __unused, OSSe
     bool result = false;
     OSDictionary *dict = OSDictionary::withCapacity(4);
     
-    require(dict, exit);
+    __Require(dict, exit);
     
     if (_queue) {
         dict->setObject("ReportQueue", _queue);
@@ -1127,6 +1209,7 @@ bool IOHIDResourceDeviceUserClient::serializeDebugState(void *ref __unused, OSSe
     SET_DICT_NUM(dict, "GetReportTimeoutCount", _getReportTimeoutCount);
     SET_DICT_NUM(dict, "EnqueueFailCount", _enqueueFailCount);
     SET_DICT_NUM(dict, "HandleReportCount", _handleReportCount);
+    SET_DICT_NUM(dict, "OutstandingAsyncCount", _outstandingAsyncCount);
     SET_DICT_NUM(dict, "MaxClientTimeoutUS", _maxClientTimeoutUS);
     
     result = dict->serialize(serializer);

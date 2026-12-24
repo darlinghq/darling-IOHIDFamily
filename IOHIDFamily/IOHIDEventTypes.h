@@ -562,6 +562,9 @@ enum {
     kIOHIDDigitizerEventEstimatedAzimuth                    = 1<<29,
     kIOHIDDigitizerEventEstimatedPressure                   = 1<<30,
     kIOHIDDigitizerEventSwipeMask                           = 0xF<<24,
+    // IOHIDEventData.h uses this and kIOHIDDigitizerEventUpdateRollMask, but Apple doesn't publish the
+    // values. With 0, roll is never marked as estimated.
+    kIOHIDDigitizerEventEstimatedRoll                       = 0,
 };
 typedef uint32_t IOHIDDigitizerEventMask;
 
@@ -596,6 +599,7 @@ enum {
     kIOHIDDigitizerEventUpdateChildEventMaskMask            = 1<<IOHIDEventFieldOffsetOf(kIOHIDEventFieldDigitizerChildEventMask),
     kIOHIDDigitizerEventUpdateIsDisplayIntegratedMask       = 1<<IOHIDEventFieldOffsetOf(kIOHIDEventFieldDigitizerIsDisplayIntegrated),
     kIOHIDDigitizerEventUpdateQualityRadiiAccuracyMask      = 1<<IOHIDEventFieldOffsetOf(kIOHIDEventFieldDigitizerQualityRadiiAccuracy),
+    kIOHIDDigitizerEventUpdateRollMask                      = 0,
 };
 typedef uint32_t IOHIDDigitizerEventUpdateMask;
 

@@ -22,7 +22,7 @@
  * @APPLE_LICENSE_HEADER_END@
  */
 
-#include <IOKit/IOLib.h>    // IOMalloc/IOFree
+#include <IOKit/IOLib.h>    // IOMalloc*/IOFree*
 #include "IOHIDInterface.h"
 #include "IOHIDDevice.h"
 #include "IOHIDElementPrivate.h"
@@ -35,8 +35,12 @@
 #include <IOKitUser/IODataQueueDispatchSource.h>
 #include "IOHIDFamilyPrivate.h"
 #include "IOHIDPrivateKeys.h"
+#include "DriverKitSharedDefs.h"
 #include <IOKit/IOKitKeys.h>
+#include <IOKit/IOKitKeysPrivate.h>
 
+#define BUFFER_CREATE_WARNING          100
+#define BUFFER_OUTSTANDING_WARNING     20
 #define kIOHIDTransportDextEntitlement "com.apple.developer.driverkit.transport.hid"
 
 #define dispatch_workloop_sync(b)            \
@@ -67,8 +71,9 @@ OSDefineMetaClassAndStructors( IOHIDInterface, IOService )
 #define _deviceElements             _reserved->deviceElements
 #define _reportPool                 _reserved->reportPool
 #define _opened                     _reserved->opened
-#define _sleeping                   _reserved->sleeping
 #define _terminated                 _reserved->terminated
+#define _bufferLeakPanic            _reserved->bufferLeakPanic
+#define _debugStats                 _reserved->debugStats
 
 //---------------------------------------------------------------------------
 // IOHIDInterface::free
@@ -82,6 +87,7 @@ void IOHIDInterface::free()
     OSSafeReleaseNULL(_serialNumberString);
     OSSafeReleaseNULL(_deviceElements);
     OSSafeReleaseNULL(_reportPool);
+    OSSafeReleaseNULL(_debugStats);
     
     if (_commandGate) {
         if ( _workLoop ) {
@@ -94,7 +100,7 @@ void IOHIDInterface::free()
 
     if ( _reserved )
     {
-        IODelete( _reserved, ExpansionData, 1 );
+        IOFreeType(_reserved, ExpansionData);
     }
     
     if (_owner) {
@@ -112,15 +118,12 @@ bool IOHIDInterface::init( OSDictionary * dictionary )
     if ( !super::init(dictionary) )
         return false;
 
-    _reserved = IONew( ExpansionData, 1 );
+    _reserved = IOMallocType(ExpansionData);
 
     if (!_reserved)
-        return false;
-		
-	bzero(_reserved, sizeof(ExpansionData));
-            
+        return false;            
         
-    bzero(_maxReportSize, sizeof(IOByteCount) * kIOHIDReportTypeCount);
+    memset(_maxReportSize, 0, sizeof(IOByteCount) * kIOHIDReportTypeCount);
         
     return true;
 }
@@ -152,21 +155,27 @@ IOReturn IOHIDInterface::message(UInt32 type,
                                  void * argument)
 {
     IOReturn result = kIOReturnSuccess;
+    OSIterator * iter;
+    IOService  * service;
+    bool         terminating = false;
+
     if (type == kIOMessageServiceIsRequestingClose) {
         result = messageClients(type, argument);
-        if (result != kIOReturnSuccess) {
-            //HIDLogError("IOHIDInterface unsuccessfully requested close of clients: 0x%08x", result);
-        } else {
-            provider->close(this);
-        }
     } else if  (type == kIOHIDMessageRelayServiceInterfaceActive && provider != _owner) {
         result = _owner->message(type, this, argument);
     } else if (type == kIOHIDDeviceWillTerminate && provider == _owner) {
         _terminated = true;
-
-        if (_sleeping && _reportAction) {
-            _sleeping = false;
-            _commandGate->commandWakeup((void *)_reportAction);
+    } else if (type == kIOHIDMessageInterfaceRematch && provider == _owner) {
+        iter = getClientIterator();
+        if (iter) {
+            while ((service = OSDynamicCast(IOService, iter->getNextObject()))) {
+                terminating = true;
+                service->terminate(kIOServiceTerminateWithRematch);
+            }
+            OSSafeReleaseNULL(iter);
+        }
+        if (!terminating) {
+            registerService();
         }
     } else {
         result = super::message(type, provider, argument);
@@ -181,9 +190,7 @@ IOReturn IOHIDInterface::message(UInt32 type,
 
 bool IOHIDInterface::start( IOService * provider )
 {
-    bool builtin = false;
-    OSArray *entitlements = NULL;
-    OSArray *subArray = NULL;
+    OSSerializer * debugSerializer  = NULL;
     
 #define SET_STR_FROM_PROP(key, val)         \
     do {                                    \
@@ -249,67 +256,17 @@ bool IOHIDInterface::start( IOService * provider )
     SET_INT_FROM_PROP(kIOHIDMaxFeatureReportSizeKey, _maxReportSize[kIOHIDReportTypeFeature]);
     SET_INT_FROM_PROP(kIOHIDReportIntervalKey, _reportInterval);
     
-    OSObject *object = _owner->copyProperty(kIOHIDPhysicalDeviceUniqueIDKey);
-    OSString *string = OSDynamicCast(OSString, object);
-    if ( string ) setProperty(kIOHIDPhysicalDeviceUniqueIDKey, string);
-    OSSafeReleaseNULL(object);
-    
-    object = _owner->copyProperty(kIOHIDBuiltInKey);
-    OSBoolean *boolean = OSDynamicCast(OSBoolean, object);
-    if (boolean) {
-        setProperty(kIOHIDBuiltInKey, boolean);
-        builtin = boolean->getValue();
-    }
-    OSSafeReleaseNULL(object);
+    publishProperties();
 
-    object = _owner->copyProperty(kIOHIDPointerAccelerationSupportKey);
-    boolean = OSDynamicCast(OSBoolean, object);
-    if (boolean) {
-        setProperty(kIOHIDPointerAccelerationSupportKey, boolean);
-    }
-    OSSafeReleaseNULL(object);
+    setRequiredDextEntitlements();
 
-    object = _owner->copyProperty(kIOHIDScrollAccelerationSupportKey);
-    boolean = OSDynamicCast(OSBoolean, object);
-    if (boolean) {
-        setProperty(kIOHIDScrollAccelerationSupportKey, boolean);
-    }
-    OSSafeReleaseNULL(object);
-    
-    entitlements = OSArray::withCapacity(1);
-    if (!entitlements) {
-        return false;
+    debugSerializer = OSSerializer::forTarget(this, OSMemberFunctionCast(OSSerializerCallback, this, &IOHIDInterface::serializeDebugState));
+    if (debugSerializer) {
+        super::setProperty("DebugState", debugSerializer);
+        OSSafeReleaseNULL(debugSerializer);
     }
     
-    OSString *str = OSString::withCString(kIOHIDTransportDextEntitlement);
-    
-    if (builtin) {
-        subArray = OSArray::withCapacity(2);
-        
-        if (subArray) {
-            if (str) {
-                subArray->setObject(str);
-                str->release();
-            }
-            
-            str = OSString::withCString(kIODriverKitTransportBuiltinEntitlementKey);
-            if (str) {
-                subArray->setObject(str);
-                str->release();
-            }
-            
-            entitlements->setObject(subArray);
-            subArray->release();
-        }
-    } else {
-        if (str) {
-            entitlements->setObject(str);
-            str->release();
-        }
-    }
-    
-    setProperty(kIOServiceDEXTEntitlementsKey, entitlements);
-    entitlements->release();
+    HIDServiceLog("start for %s:0x%llx", provider->getName(), provider->getRegistryEntryID());
     
     registerService(kIOServiceAsynchronous);
     
@@ -372,11 +329,14 @@ bool IOHIDInterface::open (
         super::close(client, options);
         return false;
     }
-    
-    // Do something with action and refcon here
-    _interruptTarget = client;
-    _interruptAction = action;
-    _interruptRefCon = refCon;
+
+    _commandGate->runActionBlock(^IOReturn{
+        // Do something with action and refcon here
+        _interruptTarget = client;
+        _interruptAction = action;
+        _interruptRefCon = refCon;
+        return kIOReturnSuccess;
+    });
     
     return true;
 }
@@ -386,16 +346,6 @@ void IOHIDInterface::close(
 								IOOptionBits				options)
 {
     _opened = false;
-    
-    _commandGate->runActionBlock(^IOReturn{
-        
-        if (_sleeping && _reportAction) {
-            _sleeping = false;
-            _commandGate->commandWakeup((void *)_reportAction);
-        }
-        return kIOReturnSuccess;
-    });
-    
 
     if (_owner) {
         _owner->close(client, options);
@@ -419,16 +369,18 @@ void IOHIDInterface::close(
     super::close(client, options);
 }
 
-static const OSSymbol * propagateProps[] = {kIOHIDPropagatePropertyKeys};
+static const char * propagateProps[] = {kIOHIDPropagatePropertyKeys};
 
 bool IOHIDInterface::setProperty( const OSSymbol * key, OSObject * object)
 {
-    require(_owner, exit);
+    __Require(_owner, exit);
 
-    for (const OSSymbol * prop : propagateProps) {
-        if (key->isEqualTo(prop)) {
+    for (const char * prop : propagateProps) {
+        const OSSymbol *sym = OSSymbol::withCString(prop);
+        if (key->isEqualTo(sym)) {
             _owner->setProperty(key, object);
         }
+        OSSafeReleaseNULL(sym);
     }
 
 exit:
@@ -493,7 +445,7 @@ IOByteCount IOHIDInterface::getMaxReportSize (IOHIDReportType type)
 
 OSArray * IOHIDInterface::createMatchingElements (
                                 OSDictionary *              matching, 
-                                IOOptionBits                options __unused)
+                                IOOptionBits                options)
 {
     UInt32                    count        = _elementArray->getCount();
     IOHIDElementPrivate *   element        = NULL;
@@ -503,6 +455,7 @@ OSArray * IOHIDInterface::createMatchingElements (
     {
         if ( matching )
         {
+
             elements = OSArray::withCapacity(count);
 
             for ( UInt32 i = 0; i < count; i ++)
@@ -515,8 +468,13 @@ OSArray * IOHIDInterface::createMatchingElements (
                 }
             }
         }
-        else
-            elements = OSArray::withArray(_elementArray);
+        else {
+            if (options & kIOHIDSearchDeviceElements) {
+                elements = OSArray::withArray(_deviceElements);
+            } else {
+                elements = OSArray::withArray(_elementArray);
+            }
+        }
     }
 
     return elements;
@@ -644,45 +602,41 @@ void IOHIDInterface::handleReportGated(AbsoluteTime timestamp,
                                        UInt32 reportID,
                                        void *ctx)
 {
-    IOReturn ret = kIOReturnSuccess;
-    IOBufferMemoryDescriptor *poolReport;
+    IOBufferMemoryDescriptor *poolReport = NULL;
+    DextDebugStats *stats;
     
-    require(_opened && !_terminated, exit);
+    __Require(_opened && !_terminated, exit);
     
-    require_action(_reportPool, exit, HIDServiceLogError("No report pool"));
+    __Require_Action(_reportPool, exit, HIDServiceLogError("No report pool"));
+
+    poolReport = OSDynamicCast(IOBufferMemoryDescriptor, _reportPool->getLastObject());
+
+    stats = _debugStats ? (DextDebugStats *)_debugStats->getVirtualAddress() : NULL;
     
-    // if the pool is empty we will have to sleep
-    _sleeping = (_reportPool->getCount() == 0);
-    
-    if (_sleeping) {
-        ret = _commandGate->commandSleep(ctx, THREAD_ABORTSAFE);
-        if (ret != THREAD_AWAKENED) {
-            HIDServiceLogError("command sleep: 0x%x", ret);
+    if (!poolReport || report->getLength() > poolReport->getLength()) {
+        HIDServiceLogDebug("Creating temporary buffer for report data");
+        if (poolReport) {
+            HIDServiceLogError("Report too large %d %d", (int)report->getLength(), (int)poolReport->getLength());
         }
-        
-        // make sure we weren't closed by close() call or are now terminating
-        require(_opened && !_terminated, exit);
+
+        if (stats) {
+            if ((stats->createdBuffers - stats->releasedBuffers) && (stats->createdBuffers - stats->releasedBuffers) % BUFFER_OUTSTANDING_WARNING == 0) {
+                HIDServiceLogError("Large amount of outstanding buffers: %u %u", stats->reportAvailableCalls, stats->reportAvailableRuns);
+            }
+            stats->createdBuffers++;
+            if (stats->createdBuffers % BUFFER_CREATE_WARNING == 0) {
+                HIDServiceLogError("Significant amount of temporary report buffers created.");
+            }
+        }
+
+        poolReport = IOBufferMemoryDescriptor::withOptions(kIOMemoryDirectionOutIn | kIOMemoryKernelUserShared, report->getLength(), page_size);
+        __Require_Action(poolReport, exit, HIDServiceLogError("BMD create"));
+    } else {
+        poolReport->retain();
+        _reportPool->removeObject(_reportPool->getCount() - 1);
     }
     
-    require_action(_reportPool->getCount(), exit, {
-        HIDServiceLogError("Report pool empty, dropping report %llu", timestamp);
-    });
-    
-    // get a report from our pool
-    poolReport = (IOBufferMemoryDescriptor *)_reportPool->getAnyObject();
-    poolReport->retain();
-    _reportPool->removeObject(poolReport);
-    
-    require_action(report->getLength() <= poolReport->getLength(), exit, {
-        HIDServiceLogError("Report too large %d %d",
-                           (int)report->getLength(), (int)poolReport->getLength());
-        
-        // return to pool
-        _reportPool->setObject(poolReport);
-        poolReport->release();
-    });
-    
-    bzero(poolReport->getBytesNoCopy(), poolReport->getLength());
+    memset(poolReport->getBytesNoCopy(), 0, poolReport->getLength());
     
     report->prepare();
     report->readBytes(0, poolReport->getBytesNoCopy(), report->getLength());
@@ -694,6 +648,9 @@ void IOHIDInterface::handleReportGated(AbsoluteTime timestamp,
                 reportID,
                 report);
     
+    if (stats) {
+        stats->reportAvailableCalls++;
+    }
     ReportAvailable(timestamp,
                     reportID,
                     (uint32_t)report->getLength(),
@@ -724,17 +681,12 @@ IOReturn IOHIDInterface::addReportToPoolGated(IOMemoryDescriptor *report)
     IOReturn ret = kIOReturnError;
     
     if (!_reportPool) {
-        _reportPool = OSSet::withCapacity(1);
+        _reportPool = OSArray::withCapacity(1);
     }
     
-    require_action(_reportPool, exit, ret = kIOReturnNoMemory);
+    __Require_Action(_reportPool, exit, ret = kIOReturnNoMemory);
     
     _reportPool->setObject(report);
-    
-    if (_sleeping && _reportAction) {
-        _sleeping = false;
-        _commandGate->commandWakeup((void *)_reportAction);
-    }
     
     ret = kIOReturnSuccess;
     
@@ -762,9 +714,9 @@ bool IOHIDInterface::openGated(IOService *forClient, IOOptionBits options, OSAct
     reportAction = OSMemberFunctionCast(InterruptReportAction, this,
                                         &IOHIDInterface::HandleReportPrivate);
     
-    require(action, exit);
+    __Require(action, exit);
     
-    require_action(!_opened, exit, result = true);
+    __Require_Action(!_opened, exit, result = true);
     
     OSSafeReleaseNULL(_reportAction);
     
@@ -804,12 +756,12 @@ IMPL(IOHIDInterface, GetSupportedCookies)
     IOBufferMemoryDescriptor *md = NULL;
     UInt32 *buff = NULL;
     
-    require_action(cookies, exit, ret = kIOReturnBadArgument);
+    __Require_Action(cookies, exit, ret = kIOReturnBadArgument);
     
     md = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut |
                                                kIOMemoryKernelUserShared,
                                                _elementArray->getCount() * sizeof(UInt32));
-    require_action(md, exit, ret = kIOReturnNoMemory);
+    __Require_Action(md, exit, ret = kIOReturnNoMemory);
     
     buff = (UInt32 *)md->getBytesNoCopy();
     
@@ -833,13 +785,13 @@ IMPL(IOHIDInterface, SetElementValues)
     IOBufferMemoryDescriptor *md = NULL;
     
     md = OSDynamicCast(IOBufferMemoryDescriptor, elementValues);
-    require_action(md && count, exit, ret = kIOReturnBadArgument);
+    __Require_Action(md && count, exit, ret = kIOReturnBadArgument);
 
     values = (UInt8 *)md->getBytesNoCopy();
     
     // Post the data to the device
     ret = _owner->postElementTransaction(values, (UInt32)md->getLength());
-    require_noerr_action(ret, exit, HIDServiceLogError("postElementValues failed: 0x%x", ret));
+    __Require_noErr_Action(ret, exit, HIDServiceLogError("postElementValues failed: 0x%x", ret));
 
 exit:
     return ret;
@@ -854,19 +806,24 @@ IMPL(IOHIDInterface, GetElementValues)
     UInt32 totalSize = 0;
     UInt32 offset = 0;
     IOBufferMemoryDescriptor *md = NULL;
-    uint32_t allocSize = 0;
+    uint32_t allocSize;
     
     md = OSDynamicCast(IOBufferMemoryDescriptor, elementValues);
-    require_action(md && count, exit, ret = kIOReturnBadArgument);
+    __Require_Action(md && count, exit, ret = kIOReturnBadArgument);
     
-    require(!os_mul_overflow(count, sizeof(IOHIDElementCookie), &allocSize), exit);
+    __Require(!os_mul_overflow(count, sizeof(IOHIDElementCookie), &allocSize), exit);
     
     values = (UInt8 *)md->getBytesNoCopy();
+
+    // ignore -Wxnu-typed-allocators, as we're not storing pointers here,
+    // no matter what the underlying type definition is
+    #pragma clang diagnostic push
+    #pragma clang diagnostic ignored "-Wxnu-typed-allocators"
+    cookies = (IOHIDElementCookie *)IONewData(IOHIDElementCookie, count);
+    #pragma clang diagnostic pop
+    __Require_Action(cookies, exit, ret = kIOReturnNoMemory);
     
-    cookies = (IOHIDElementCookie *)IOMalloc(allocSize);
-    require_action(cookies, exit, ret = kIOReturnNoMemory);
-    
-    bzero(cookies, count);
+    memset(cookies, 0, count);
     
     // get the cookies from the buffer
     for (unsigned int i = 0; i < count; i++) {
@@ -880,7 +837,7 @@ IMPL(IOHIDInterface, GetElementValues)
         header = (IOHIDElementValueHeader *)values;
         
         element = (IOHIDElementPrivate *)_deviceElements->getObject(header->cookie);
-        require_action(element, exit, {
+        __Require_Action(element, exit, {
             HIDLogError("No element for cookie %d", (unsigned int)header->cookie);
             ret = kIOReturnBadArgument;
         });
@@ -889,7 +846,7 @@ IMPL(IOHIDInterface, GetElementValues)
         
         // size check
         totalSize += sizeof(IOHIDElementValueHeader) + valueSize;
-        require_action(totalSize <= elementValues->getLength(), exit, {
+        __Require_Action(totalSize <= elementValues->getLength(), exit, {
             HIDLogError("IOHIDInterface GetElementValues totalSize: %d length: %d",
                         (unsigned int)totalSize, (int)elementValues->getLength());
             ret = kIOReturnBadArgument;
@@ -901,7 +858,7 @@ IMPL(IOHIDInterface, GetElementValues)
     }
     
     ret = _owner->updateElementValues(cookies, count);
-    require_noerr_action(ret, exit, HIDServiceLogError("updateElementValues failed: 0x%x", ret));
+    __Require_noErr_Action(ret, exit, HIDServiceLogError("updateElementValues failed: 0x%x", ret));
     
     values = (UInt8 *)md->getBytesNoCopy();
     totalSize = 0;
@@ -936,8 +893,124 @@ IMPL(IOHIDInterface, GetElementValues)
     
 exit:
     if (cookies) {
-        IOFree(cookies, allocSize);
+        #pragma clang diagnostic push
+        #pragma clang diagnostic ignored "-Wxnu-typed-allocators"
+        IODeleteData(cookies, IOHIDElementCookie, count);
+        #pragma clang diagnostic pop
     }
     
     return ret;
+}
+
+kern_return_t
+IMPL(IOHIDInterface, SendDebugBuffer)
+{
+    if (debug) {
+        _debugStats = debug->map();
+    }
+    return kIOReturnSuccess;
+}
+
+bool IOHIDInterface::serializeDebugState(void *ref __unused,
+                                         OSSerialize *serializer)
+{
+    bool             result = false;
+    OSDictionary   * dict = OSDictionary::withCapacity(4);
+    OSNumber       * num;
+    DextDebugStats   stats = {0, 0, 0, 0};
+
+    __Require(dict, exit);
+
+    if (_debugStats) {
+        memcpy(&stats, (void *)_debugStats->getVirtualAddress(), sizeof(DextDebugStats));
+    }
+
+    if ((num = OSNumber::withNumber(stats.reportAvailableCalls, 32))) {
+        dict->setObject("ReportAvailableCalls", num);
+        OSSafeReleaseNULL(num);
+    }
+    if ((num = OSNumber::withNumber(stats.reportAvailableRuns, 32))) {
+        dict->setObject("ReportAvailableRuns", num);
+        OSSafeReleaseNULL(num);
+    }
+    if ((num = OSNumber::withNumber(stats.createdBuffers, 32))) {
+        dict->setObject("CreatedBuffers", num);
+        OSSafeReleaseNULL(num);
+    }
+    if ((num = OSNumber::withNumber(stats.releasedBuffers, 32))) {
+        dict->setObject("ReleasedBuffers", num);
+        OSSafeReleaseNULL(num);
+    }
+
+    result = dict->serialize(serializer);
+
+exit:
+    OSSafeReleaseNULL(dict);
+    return result;
+}
+
+void IOHIDInterface::publishProperties()
+{
+    const struct {
+        char const * key;
+        OSMetaClass const * const type;
+    } properties[] = {
+        { .key = kIOHIDPhysicalDeviceUniqueIDKey,       .type = OSTypeID(OSString)  },
+        { .key = kIOHIDBuiltInKey,                      .type = OSTypeID(OSBoolean) },
+        { .key = kIOHIDPointerAccelerationSupportKey,   .type = OSTypeID(OSBoolean) },
+        { .key = kIOHIDScrollAccelerationSupportKey,    .type = OSTypeID(OSBoolean) },
+        { .key = kIOHIDSupportsIOFastPathKey,           .type = OSTypeID(OSBoolean) },
+        { .key = kIOHIDSpatialBluetoothAccessoryKey,    .type = OSTypeID(OSBoolean) },
+        { .key = kIOUniformTypeIdentifiersKey,          .type = OSTypeID(OSObject)  },
+        { .key = kIOHIDSupportsInputTopology,           .type = OSTypeID(OSBoolean) },
+    };
+    const size_t count = sizeof(properties) / sizeof(properties[0]);
+
+    for (size_t i = 0; i < count; ++i) {
+        OSObject * object = _owner->copyProperty(properties[i].key);
+        if (safeMetaCast(object, properties[i].type)) {
+            setProperty(properties[i].key, object);
+        }
+        OSSafeReleaseNULL(object);
+    }
+}
+
+void IOHIDInterface::setRequiredDextEntitlements()
+{
+    OSBoolean * builtinProperty = OSDynamicCast(OSBoolean, getProperty(kIOHIDBuiltInKey));
+    bool builtin = builtinProperty ? builtinProperty->getValue() : false;
+
+    OSArray * entitlements = OSArray::withCapacity(1);
+    assert(entitlements);
+
+    OSString * str = OSString::withCString(kIOHIDTransportDextEntitlement);
+    assert(str);
+
+    if (builtin) {
+        // built-in devices require both the kIOHIDTransportDextEntitlement and
+        // kIODriverKitTransportBuiltinEntitlementKey entitlements. a nested
+        // array is used to denote an AND requirement for entitlements.
+        OSArray * subArray = OSArray::withCapacity(2);
+        assert(subArray);
+
+        subArray->setObject(str);
+        str->release();
+
+        str = OSString::withCString(kIODriverKitTransportBuiltinEntitlementKey);
+        assert(str);
+
+        subArray->setObject(str);
+        str->release();
+
+        entitlements->setObject(subArray);
+        subArray->release();
+    } else {
+        // non-built-in devices only require the kIOHIDTransportDextEntitlement
+        // entitlement
+        entitlements->setObject(str);
+        str->release();
+    }
+
+    setProperty(kIOServiceDEXTEntitlementsKey, entitlements);
+    entitlements->release();
 }

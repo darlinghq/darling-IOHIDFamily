@@ -28,7 +28,6 @@
 #include "IOHIDDevice.h"
 #endif
 
-#include "IOHIDDebug.h"
 #include <pexpert/pexpert.h>
 
 __BEGIN_DECLS
@@ -53,6 +52,35 @@ void handle_stackshot_keychord(uint32_t keycode);
 #define NX_HARDWARE_TICKLE  (NX_LASTEVENT+1)
 
 #define kIOHIDDeviceWillTerminate     iokit_family_msg(sub_iokit_hidsystem, 8)
+
+
+/*!
+ * @method IsIOHIDRestrictedIOKitProperty
+ *
+ * @abstract
+ * Checks OSSymbols to see if they are restricted IOKit properties that should not be allowed to be set.
+ *
+ * @param key
+ * The key that is trying to be set
+ *
+ * @result
+ * Returns true if the property is restricted and should not be set by userland clients. Returns false otherwise.
+ */
+bool IsIOHIDRestrictedIOKitProperty(const OSSymbol* key);
+
+/*!
+ * @method IsIOHIDRestrictedIOKitPropertyDictionary
+ *
+ * @abstract
+ * Checks OSDictionaries for restricted IOKit properties that should not be allowed to be set.
+ *
+ * @param properties
+ * The dictionary that needs to be checked
+ *
+ * @result
+ * Returns true if the any property is restricted in the dictionary and should not be set by userland clients. Returns false otherwise.
+ */
+bool IsIOHIDRestrictedIOKitPropertyDictionary(const OSDictionary* properties);
 #endif
 
 bool isSingleUser();
@@ -61,13 +89,13 @@ bool isSingleUser();
 * @method getFixedValue
 *
 * @abstract
-* convert length in cm to IOFixed milimeter for given unit exponent.
+* convert length in cm to IOFixed millimeter for given unit exponent.
 *
 * @discussion
 * As per HID spec  unit and unit exponent can be associated with given value.
 * Example :
 * Value : 0x100, Unit : 0x11, Unit Exponent : 0xE represents 25.6 mm (256 * 10–2 cm).
-* This function converts value based on unit and unit exponent to IOFixed. Currenlty
+* This function converts value based on unit and unit exponent to IOFixed. Currently
 * it only supports unit as length in cm.
 *
 * @param value
@@ -85,6 +113,12 @@ bool isSingleUser();
 IOFixed getFixedValue(uint32_t value, uint32_t unit, uint32_t exponent);
 
 #define kHIDDtraceDebug "hid_dtrace_debug"
+
+typedef enum {
+    kHIDTraceGetReport = 1,
+    kHIDTraceSetReport,
+    kHIDTraceHandleReport,
+} HIDTraceFunctionType;
 
 __attribute__((optnone)) __attribute__((unused)) static uint32_t gIOHIDFamilyDtraceDebug()
 {
@@ -106,6 +140,15 @@ __attribute__((optnone)) __attribute__((unused)) static uint32_t gIOHIDFamilyDtr
  funcType : 1(getReport), 2(setReport), 3(handleReport),
  */
 void hid_trace(HIDTraceFunctionType functionType, uintptr_t arg1, uintptr_t arg2, uintptr_t arg3, uintptr_t arg4, uintptr_t arg5);
+
+/*!
+ * @define kIOHIDMessageInterfaceRematch
+ *
+ * @abstract
+ * Message from an IOHIDDevice to tell an IOHIDInterface to terminate any clients and rematch
+ *
+ */
+#define kIOHIDMessageInterfaceRematch iokit_vendor_specific_msg(3)
 
 __END_DECLS
 

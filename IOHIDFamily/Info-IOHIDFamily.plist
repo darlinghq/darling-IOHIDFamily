@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
 	<key>CFBundleExecutable</key>
@@ -47,6 +47,8 @@
 			<string>IOHIDEventDriver</string>
 			<key>IOProviderClass</key>
 			<string>IOHIDInterface</string>
+			<key>IOMatchDefer</key>
+			<true/>
 		</dict>
 		<key>IOHIDEventServiceUserClient</key>
 		<dict>
@@ -179,6 +181,22 @@
 				<true/>
 			</dict>
 		</dict>
+		<key>IOHIDBTCETimeSyncService</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>com.apple.iokit.IOHIDFamily</string>
+			<key>IOClass</key>
+			<string>IOHIDBTCETimeSyncService</string>
+			<key>IOProviderClass</key>
+			<string>IOHIDDevice</string>
+			<key>IOMatchCategory</key>
+			<string>IOHIDTimeSyncService</string>
+			<key>IOPropertyMatch</key>
+			<dict>
+				<key>HIDTimeSyncProtocol</key>
+				<integer>3</integer>
+			</dict>
+		</dict>
 	</dict>
 	<key>NSHumanReadableCopyright</key>
 	<string>$(IOHIDFAMILY_COPYRIGHT)</string>
@@ -199,9 +217,11 @@
 		<key>com.apple.kpi.mach</key>
 		<string>11.0</string>
 		<key>com.apple.kpi.private</key>
-		<string>11.0</string>
+		<string>22.0</string>
 		<key>com.apple.kpi.unsupported</key>
 		<string>11.0</string>
+		<key>com.apple.iokit.CoreAnalyticsFamily</key>
+		<string>1.0</string>
 	</dict>
 	<key>OSBundleRequired</key>
 	<string>Root</string>

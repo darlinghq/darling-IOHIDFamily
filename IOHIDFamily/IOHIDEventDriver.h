@@ -65,6 +65,8 @@ private:
     struct ExpansionData {
         SInt32  absoluteAxisRemovalPercentage;
         SInt32  preferredAxisRemovalPercentage;
+        UInt64  supportedEventsTypeMask;
+        bool    appleVendorSupported;
         
         struct {
             OSArray *           elements;
@@ -83,13 +85,13 @@ private:
             OSArray *           elements;
             OSArray *           blessedUsagePairs;
             UInt8               bootMouseData[4];
-            bool                appleVendorSupported;
             IOHIDElement *      keyboardPower;
         } keyboard;
         
         struct {
             IOHIDElement *      deviceModeElement;
             OSArray *           transducers;
+            OSArray *           transducerStates;
             IOHIDElement *      touchCancelElement;
             bool                native;
             bool                collectionDispatch;
@@ -98,6 +100,7 @@ private:
             IOHIDElement *      relativeScanTime;
             IOHIDElement *      surfaceSwitch;
             IOHIDElement *      reportRate;
+            IOHIDElement *      noiseMetric;
             OSArray *           buttons;
         } digitizer;
         
@@ -158,6 +161,15 @@ private:
                 unsigned int  right;
             } thumbstick;
             
+            struct {
+                IOFixed l4;
+                IOFixed r4;
+                IOFixed m1;
+                IOFixed m2;
+                IOFixed m3;
+                IOFixed m4;
+            } extra;
+            
         } gameController;
       
         struct {
@@ -187,6 +199,10 @@ private:
         } temperature;
 
         struct {
+            OSArray *           elements;
+        } heartrate;
+
+        struct {
             IOHIDElement *      reportInterval;
             IOHIDElement *      maxFIFOEvents;
             IOHIDElement *      reportLatency;
@@ -208,6 +224,9 @@ private:
         struct {
             OSArray * elements;
         } proximity;
+
+        OSArray *               keyboardUsages;
+        OSArray *               vendorUsages;
 
         UInt64  lastReportTime;
 
@@ -240,7 +259,8 @@ private:
     bool                    parseDeviceOrientationElement(IOHIDElement * element);
     bool                    parsePhaseElement(IOHIDElement * element);
     bool                    parseProximityElement(IOHIDElement * element);
-
+    bool                    parseHeartRateElement(IOHIDElement * element);
+    
     void                    processLEDElements();
     void                    processDigitizerElements();
     void                    processMultiAxisElements();
@@ -265,7 +285,8 @@ private:
     void                    setSensorProperties();
     void                    setDeviceOrientationProperties();
     void                    setSurfaceDimensions();
-
+    void                    setHeartRateProperties();
+    
     UInt32                  checkGameControllerElement(IOHIDElement * element);
     UInt32                  checkMultiAxisElement(IOHIDElement * element);
     
@@ -295,6 +316,7 @@ private:
     void                    handleDeviceOrientationReport(AbsoluteTime timeStamp, UInt32 reportID);
     void                    handlePhaseReport(AbsoluteTime timeStamp, UInt32 reportID);
     void                    handleProximityReport(AbsoluteTime, UInt32 reportID);
+    void                    handleHeartRateReport(AbsoluteTime timeStamp, UInt32 reportID);
 
     bool                    serializeCharacterGestureState(void * ref, OSSerialize * serializer);
     bool                    conformTo (UInt32 usagePage, UInt32 usage);
@@ -305,7 +327,7 @@ private:
 protected:
 
     virtual void            free(void) APPLE_KEXT_OVERRIDE;
-    
+
     virtual OSArray *       getReportElements(void) APPLE_KEXT_OVERRIDE;
     
     virtual bool            handleStart( IOService * provider ) APPLE_KEXT_OVERRIDE;

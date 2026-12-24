@@ -29,6 +29,8 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/usb/IOUSBHostFamily.h>
 #include <IOKit/hid/IOHIDEventServiceTypes.h>
+#include <IOKit/IOCommand.h>
+#include <IOKit/IOKitKeysPrivate.h>
 
 #include "IOHIDKeys.h"
 #include "IOHIDSystem.h"
@@ -39,6 +41,7 @@
 #include "OSStackRetain.h"
 #include <sys/sysctl.h>
 #include <kern/debug.h>
+#include <libkern/c++/OSBoundedArrayRef.h>
 
     #include "IOHIDPointing.h"
     #include "IOHIDKeyboard.h"
@@ -190,12 +193,10 @@ bool IOHIDEventService::init ( OSDictionary * properties )
     if (!super::init(properties))
         return false;
 
-    _reserved = IONew(ExpansionData, 1);
+    _reserved = IOMallocType(ExpansionData);
     if (!_reserved) {
         return false;
     }
-    
-    bzero(_reserved, sizeof(ExpansionData));
 
     _nubLock = IORecursiveLockAlloc();
  
@@ -213,12 +214,10 @@ bool IOHIDEventService::init ( OSDictionary * properties )
 //====================================================================================================
 bool IOHIDEventService::start ( IOService * provider )
 {
-    UInt32      bootProtocol  = 0;
     OSObject    *obj          = NULL;
-    OSNumber    *number       = NULL;
-    OSString    *string       = NULL;
-    OSBoolean   *boolean      = NULL;
     IOHIDDevice *device       = NULL;
+
+    HIDServiceLogInfo("start");
 
     _provider = provider;
     _provider->retain();
@@ -252,87 +251,29 @@ bool IOHIDEventService::start ( IOService * provider )
     if (!_commandGate || (_workLoop->addEventSource(_commandGate) != kIOReturnSuccess))
         return false;
 
-    calculateStandardType();
-
     SET_HID_PROPERTIES(this);
     SET_HID_PROPERTIES_EMBEDDED(this);
-
-    obj = copyProperty("BootProtocol");
-    number = OSDynamicCast(OSNumber, obj);
-    if (number)
-        bootProtocol = number->unsigned32BitValue();
-    OSSafeReleaseNULL(obj);
     
-    obj = copyProperty(kIOHIDPhysicalDeviceUniqueIDKey);
-    string = OSDynamicCast(OSString, obj);
-    if (string)
-        setProperty(kIOHIDPhysicalDeviceUniqueIDKey, string);
-    OSSafeReleaseNULL(obj);
-    
-    obj = provider->copyProperty(kIOHIDBuiltInKey);
-    boolean = OSDynamicCast(OSBoolean, obj);
-    if (boolean)
-        setProperty(kIOHIDBuiltInKey, boolean);
-    OSSafeReleaseNULL(obj);
+    publishProperties();
 
-    obj = provider->copyProperty(kIOHIDProtectedAccessKey);
-    boolean = OSDynamicCast(OSBoolean, obj);
-    if (boolean)
-        setProperty(kIOHIDProtectedAccessKey, boolean);
-    OSSafeReleaseNULL(obj);
-
-    obj = provider->copyProperty(kIOHIDPointerAccelerationSupportKey);
-    boolean = OSDynamicCast(OSBoolean, obj);
-    if (boolean) {
-        setProperty(kIOHIDPointerAccelerationSupportKey, boolean);
+    // bluetooth does not set the kIOHIDSupportsIOFastPathKey on the user device
+    // for trackable accessories, which is required for the fast path drivers to
+    // match. As a workaround, set it manually when the property they are using
+    // (kIOHIDSpatialBluetoothAccessoryKey) is present.
+    //
+    // This can be removed once <rdar://144577914> has been addressed.
+    obj = _provider->copyProperty(kIOHIDSpatialBluetoothAccessoryKey);
+    if (obj && OSDynamicCast(OSBoolean, obj)) {
+        bool ok = setProperty(kIOHIDSupportsIOFastPathKey, obj);
+        assert(ok);
     }
     OSSafeReleaseNULL(obj);
 
-    obj = provider->copyProperty(kIOHIDScrollAccelerationSupportKey);
-    boolean = OSDynamicCast(OSBoolean, obj);
-    if (boolean) {
-        setProperty(kIOHIDScrollAccelerationSupportKey, boolean);
-    }
-    OSSafeReleaseNULL(obj);
+    calculatePowerButtonNmiSupport();
 
-   
-    int legacy_shim;
-    
-    _powerButtonNmi = false;
-    
-    // Figure out whether the power button should trigger an NMI (i.e. a panic)
-    UInt32 debugFlags = 0;
-    if (PE_parse_boot_argn("debug", &debugFlags, sizeof(debugFlags))) {
-        if ((debugFlags & DB_NMI) && (debugFlags & DB_NMI_BTN_ENA)) {
-            _powerButtonNmi = true;
-        }
-    }
-    
-    if (!PE_parse_boot_argn("hid-legacy-shim", &legacy_shim, sizeof (legacy_shim))) {
-        legacy_shim = 0;
-    }
-    
-    IOLog("HID: Legacy shim %d\n", kLegacyShimEnabled);
-    
-    if (legacy_shim) {
-        
-        _keyboardShim  = kLegacyShimEnabled;
-#ifdef POINTING_SHIM_SUPPORT
-        _pointingShim  = kLegacyShimEnabled;
-#endif
-    } else {
- 
-        boolean_t singleUser = isSingleUser();
-        
-#ifdef POINTING_SHIM_SUPPORT
-        _pointingShim = kLegacyShimDisabled;
-#endif
-        _keyboardShim = singleUser ? kLegacyShimEnabledForSingleUserMode : kLegacyShimDisabled;
-        
-    }
-    
-    
-    parseSupportedElements (getReportElements(), bootProtocol);
+    calculateLegacyShimSupport();
+
+    parseSupportedElements(getReportElements(), getBootProtocol());
     
     if (supportsHeadset(getReportElements())) {
         setProperty(kIOHIDDeviceTypeHintKey, kIOHIDDeviceTypeHeadsetKey);
@@ -341,8 +282,34 @@ bool IOHIDEventService::start ( IOService * provider )
         }
     }
 
+    // For accurate results this should run after parseSupportedElements, so that if KeyboardLayout is
+    // used the relevent properties from the layout elements are set.
+    calculateStandardType();
+
     _readyForInputReports = true;
-    
+
+    // Initialize HIDRM state based on built-in status
+    OSBoolean *builtIn = OSDynamicCast(OSBoolean, getProperty(kIOHIDBuiltInKey));
+    OSString *stateString = NULL;
+    if (builtIn && builtIn->getValue()) {
+        // Built-in devices are always allowed
+        stateString = OSString::withCString("Allowed");
+        HIDServiceLogInfo("HIDRM: Built-in device detected, state = Allowed");
+    } else {
+        // External devices default to unknown until HIDRM state updates
+        stateString = OSString::withCString("Unknown");
+        HIDServiceLogInfo("HIDRM: External device detected, state = Unknown");
+    }
+
+    // Publish HIDRM state as property on both this service and parent device
+    if (stateString) {
+        setProperty(kIOHIDRMDeviceStateKey, stateString);
+        if (device) {
+            device->setProperty(kIOHIDRMDeviceStateKey, stateString);
+        }
+        stateString->release();
+    }
+
     obj = getProperty(kIOHIDRegisterServiceKey);
     if (obj != kOSBooleanFalse) {
         registerService(kIOServiceAsynchronous);
@@ -377,6 +344,8 @@ static void stopAndReleaseShim ( IOService * service, IOService * provider )
 //====================================================================================================
 void IOHIDEventService::stop( IOService * provider )
 {
+    HIDServiceLogInfo("stop");
+
     handleStop ( provider );
 
     if (_multiAxis.timer) {
@@ -431,16 +400,37 @@ void IOHIDEventService::calculateStandardType()
     OSNumber *          number;
     OSObject *          obj;
 
-        obj = copyProperty(kIOHIDStandardTypeKey);
-        number = OSDynamicCast(OSNumber, obj);
-        if ( number ) {
-        }
-        else {
-            UInt16 productID    = getProductID();
-            UInt16 vendorID     = getVendorID();
+    obj = copyProperty(kIOHIDStandardTypeKey);
+    number = OSDynamicCast(OSNumber, obj);
+    if ( number ) {
+    }
+    else {
+        UInt16 productID    = getProductID();
+        UInt16 vendorID     = getVendorID();
+        OSObject* temp = nullptr;
 
+        temp = copyProperty(kIOHIDKeyboardLayoutValueKey);
+        number = OSDynamicCast(OSNumber, temp);
+        if (number) {
+            uint32_t value = number->unsigned32BitValue();
+            switch (value)
+            {
+                case kIOHIDKeyboardPhysicalLayoutType101:
+                    result = kIOHIDStandardTypeANSI;
+                    break;
+                case kIOHIDKeyboardPhysicalLayoutType102:
+                    result = kIOHIDStandardTypeISO;
+                    break;
+                case kIOHIDKeyboardPhysicalLayoutType106:
+                    result = kIOHIDStandardTypeJIS;
+                    break;
+                default:
+                    result = kIOHIDStandardTypeUnspecified;
+                    break;
+            }
+            setProperty(kIOHIDStandardTypeKey, result, 32);
+        } else {
             if (vendorID == kUSBHostVendorIDAppleComputer) {
-
                 switch (productID) {
                     case kprodUSBCosmoISOKbd:  //Cosmo ISO
                     case kprodUSBAndyISOKbd:  //Andy ISO
@@ -464,6 +454,8 @@ void IOHIDEventService::calculateStandardType()
                 setProperty(kIOHIDStandardTypeKey, result, 32);
             }
         }
+        OSSafeReleaseNULL(temp);
+    }
     OSSafeReleaseNULL(obj);
 
 }
@@ -478,7 +470,7 @@ bool IOHIDEventService::supportsHeadset(OSArray *elements)
     bool playPause = false, volumeIncrement = false, volumeDecrement = false;
     bool unsupportedUsage = false;
     
-    require(elements, exit);
+    __Require(elements, exit);
     
     for (index = 0, count = elements->getCount(); index < count; index++) {
         IOHIDElement *element = NULL;
@@ -542,14 +534,14 @@ bool IOHIDEventService::supportsHeadset(OSArray *elements)
     
     // If kHIDPage_Telephony/kHIDUsage_Tfon_Flash element was not present, then
     // device must conform to primaryUsagePage/primaryUsage of consumer/consumer control
-    require_quiet(getPrimaryUsagePage() == kHIDPage_Consumer &&
+    __Require_Quiet(getPrimaryUsagePage() == kHIDPage_Consumer &&
                   getPrimaryUsage() == kHIDUsage_Csmr_ConsumerControl, exit);
     
     // Play/Pause, volume increment and volume decrement elements must be present
-    require_quiet(playPause && volumeIncrement && volumeDecrement, exit);
+    __Require_Quiet(playPause && volumeIncrement && volumeDecrement, exit);
     
     // None of the unsupported elements must be present
-    require_quiet(!unsupportedUsage, exit);
+    __Require_Quiet(!unsupportedUsage, exit);
     
     result = true;
     
@@ -558,7 +550,7 @@ exit:
 }
 
 
-static const OSSymbol * propagateProps[] = {kIOHIDPropagatePropertyKeys};
+static const char * propagateProps[] = {kIOHIDPropagatePropertyKeys};
 
 //====================================================================================================
 // IOHIDEventService::setSystemProperties
@@ -566,9 +558,26 @@ static const OSSymbol * propagateProps[] = {kIOHIDPropagatePropertyKeys};
 IOReturn IOHIDEventService::setSystemProperties( OSDictionary * properties )
 {
     OSNumber *      number      = NULL;
+    OSString *      hidrmDeviceState      = NULL;
 
     if ( !properties )
         return kIOReturnBadArgument;
+    
+    hidrmDeviceState = OSDynamicCast(OSString, properties->getObject(kIOHIDRMDeviceStateKey));
+    if (hidrmDeviceState) {
+        setProperty(kIOHIDRMDeviceStateKey, hidrmDeviceState);
+        properties->removeObject(kIOHIDRMDeviceStateKey);
+
+        if(hidrmDeviceState->isEqualTo("Allowed")) {
+            registerService();
+        }
+
+        // Sync property to parent IOHIDDevice
+        IOHIDDevice *device = OSDynamicCast(IOHIDDevice, _provider->getProvider());
+        if (device) {
+            device->setProperty(kIOHIDRMDeviceStateKey, hidrmDeviceState);
+        }
+    }
     
     if ( properties->getObject(kIOHIDDeviceParametersKey) == kOSBooleanTrue ) {
         OSObject *obj = copyProperty(kIOHIDEventServicePropertiesKey);
@@ -599,11 +608,13 @@ IOReturn IOHIDEventService::setSystemProperties( OSDictionary * properties )
     }
 
     if (_provider && !isInactive()) {
-        for (const OSSymbol * prop : propagateProps) {
-            OSObject *val = properties->getObject(prop);
+        for (const char * prop : propagateProps) {
+            const OSSymbol *sym = OSSymbol::withCString(prop);
+            OSObject *val = properties->getObject(sym);
             if (val) {
                 _provider->setProperty(prop, val);
             }
+            OSSafeReleaseNULL(sym);
         }
     }
     
@@ -618,9 +629,9 @@ IOReturn IOHIDEventService::setProperties( OSObject * properties )
     OSDictionary *  propertyDict    = OSDynamicCast(OSDictionary, properties);
     IOReturn        ret             = kIOReturnBadArgument;
     if (propertyDict) {
-      propertyDict->setObject(kIOHIDDeviceParametersKey, kOSBooleanTrue);
-      ret = setSystemProperties( propertyDict );
-      propertyDict->removeObject(kIOHIDDeviceParametersKey);
+        propertyDict->setObject(kIOHIDDeviceParametersKey, kOSBooleanTrue);
+        ret = setSystemProperties( propertyDict );
+        propertyDict->removeObject(kIOHIDDeviceParametersKey);
     }
     return ret;
 }
@@ -645,6 +656,9 @@ void IOHIDEventService::parseSupportedElements ( OSArray * elementArray, UInt32 
     bool                keyboardDevice      = false;
     bool                consumerDevice      = false;
     bool                escKeySupported     = false;
+    bool                doNotDisturbSupported = false;
+    IOHIDElement *      keyboardLayoutElement = nullptr;
+    IOHIDReportType     reportType;
     
     switch ( bootProtocol )
     {
@@ -691,6 +705,9 @@ void IOHIDEventService::parseSupportedElements ( OSArray * elementArray, UInt32 
                         case kHIDUsage_GD_SystemSleep:
                         case kHIDUsage_GD_SystemWakeUp:
                             consumerDevice      = true;
+                            break;
+                        case kHIDUsage_GD_DoNotDisturb:
+                            doNotDisturbSupported = true;
                             break;
                     }
                     break;
@@ -747,6 +764,14 @@ void IOHIDEventService::parseSupportedElements ( OSArray * elementArray, UInt32 
 
                 case kHIDPage_Consumer:
                     consumerDevice = true;
+                    switch ( usage )
+                    {
+                        case kHIDUsage_Csmr_KeyboardPhysicalLayout:
+                            if (element->getReportType(&reportType) && reportType == kIOHIDReportTypeFeature) {
+                                keyboardLayoutElement = element;
+                            }
+                            break;
+                    }
                     break;
                 case kHIDPage_Digitizer:
                     pointingDevice = true;
@@ -833,6 +858,7 @@ void IOHIDEventService::parseSupportedElements ( OSArray * elementArray, UInt32 
     if (keyboardDevice) {
         setProperty(kIOHIDKeyboardSupportedModifiersKey, supportedModifiers, 32);
         setProperty("HIDKeyboardKeysDefined", true);
+        setProperty(kIOHIDKeyboardSupportsDoNotDisturbKey, doNotDisturbSupported ? kOSBooleanTrue : kOSBooleanFalse);
     }
     
     if (keyboardDevice) {
@@ -842,6 +868,11 @@ void IOHIDEventService::parseSupportedElements ( OSArray * elementArray, UInt32 
         if (!getProperty(kIOHIDKeyboardSupportsEscKey)) {
             setProperty(kIOHIDKeyboardSupportsEscKey, escKeySupported ? kOSBooleanTrue : kOSBooleanFalse);
         }
+    }
+
+    if (keyboardLayoutElement) {
+        UInt32 value = keyboardLayoutElement->getValue(kIOHIDValueOptionsUpdateElementValues);
+        setProperty(kIOHIDKeyboardLayoutValueKey, value, 32);
     }
     
     
@@ -877,12 +908,12 @@ IOHIDPointing * IOHIDEventService::newPointingShim (
     IOHIDPointing   *pointingNub = IOHIDPointing::Pointing(buttonCount, pointerResolution, scrollResolution, isDispatcher);;
     OSNumber        *value;
     
-    require(pointingNub, no_nub);
+    __Require(pointingNub, no_nub);
 
 	SET_HID_PROPERTIES(pointingNub);
 
-    require(pointingNub->attach(this), no_attach);
-    require(pointingNub->start(this), no_start);
+    __Require(pointingNub->attach(this), no_attach);
+    __Require(pointingNub->start(this), no_start);
     value = OSNumber::withNumber(getRegistryEntryID(), 64);
     if (value) {
         pointingNub->setProperty(kIOHIDAltSenderIdKey, value);
@@ -913,12 +944,12 @@ IOHIDKeyboard * IOHIDEventService::newKeyboardShim (
     bool            isDispatcher = ((options & kShimEventProcessor) == 0);
     IOHIDKeyboard   *keyboardNub = IOHIDKeyboard::Keyboard(supportedModifiers, isDispatcher);
 
-    require(keyboardNub, no_nub);
+    __Require(keyboardNub, no_nub);
 
         SET_HID_PROPERTIES(keyboardNub);
 
-    require(keyboardNub->attach(this), no_attach);
-    require(keyboardNub->start(this), no_start);
+    __Require(keyboardNub->attach(this), no_attach);
+    __Require(keyboardNub->start(this), no_start);
     keyboardNub->setProperty(kIOHIDAltSenderIdKey, OSNumber::withNumber(getRegistryEntryID(), 64));
 
     return keyboardNub;
@@ -942,12 +973,12 @@ IOHIDConsumer * IOHIDEventService::newConsumerShim ( IOOptionBits options )
     bool            isDispatcher = ((options & kShimEventProcessor) == 0);
     IOHIDConsumer   *consumerNub = IOHIDConsumer::Consumer(isDispatcher);;
 
-    require(consumerNub, no_nub);
+    __Require(consumerNub, no_nub);
 
         SET_HID_PROPERTIES(consumerNub);
 
-    require(consumerNub->attach(this), no_attach);
-    require(consumerNub->start(this), no_start);
+    __Require(consumerNub->attach(this), no_attach);
+    __Require(consumerNub->start(this), no_start);
     consumerNub->setProperty(kIOHIDAltSenderIdKey, OSNumber::withNumber(getRegistryEntryID(), 64));
 
     return consumerNub;
@@ -1077,8 +1108,7 @@ void IOHIDEventService::free()
     }
 
     if (_reserved) {
-        IODelete(_reserved, ExpansionData, 1);
-        _reserved = NULL;
+        IOFreeType(_reserved, ExpansionData);
     }
 
     if (_clientDictLock) {
@@ -1143,7 +1173,7 @@ void IOHIDEventService::handleClose(IOService * client, IOOptionBits options __u
 
     // Copy before mutation.
     clientDict = OSDictionary::withDictionary(_clientDict);
-    require(clientDict, exit);
+    __Require(clientDict, exit);
 
     _clientDict->release();
     _clientDict = clientDict;
@@ -1366,7 +1396,6 @@ void IOHIDEventService::multiAxisTimerCallback(IOTimerEventSource *sender __unus
     dispatchMultiAxisPointerEvent(timestamp, _multiAxis.buttonState, _multiAxis.x, _multiAxis.y, _multiAxis.z, _multiAxis.rX, _multiAxis.rY, _multiAxis.rZ, _multiAxis.options | kIOHIDEventOptionIsRepeat);
 }
 
-
 KeyValueMask IOHIDEventService::keyMonitorTable[] = {
     {Key(kHIDPage_KeyboardOrKeypad, kHIDUsage_KeyboardLeftControl       ),     kKeyMaskCtrl},
     {Key(kHIDPage_KeyboardOrKeypad, kHIDUsage_KeyboardRightControl      ),     kKeyMaskCtrl},
@@ -1388,43 +1417,53 @@ KeyValueMask IOHIDEventService::keyMonitorTable[] = {
 };
 
 DebugKeyAction IOHIDEventService::debugKeyActionTable[] = {
-    { (kKeyMaskCtrl | kKeyMaskShift | kKeyMaskAlt | kKeyMaskLeftCommand | kKeyMaskPeriod),
-    IOHIDEventService::debugActionSysdiagnose,
-    (void*)kHIDUsage_KeyboardPeriod
-    },
-    { (kKeyMaskCtrl | kKeyMaskShift | kKeyMaskAlt | kKeyMaskRightCommand | kKeyMaskPeriod),
+    { false,
+      (kKeyMaskCtrl | kKeyMaskShift | kKeyMaskAlt | kKeyMaskLeftCommand | kKeyMaskPeriod),
       IOHIDEventService::debugActionSysdiagnose,
       (void*)kHIDUsage_KeyboardPeriod
     },
-    { (kKeyMaskCtrl | kKeyMaskShift | kKeyMaskAlt | kKeyMaskLeftCommand | kKeyMaskComma),
-    IOHIDEventService::debugActionSysdiagnose,
-    (void*)kHIDUsage_KeyboardComma
+    { false,
+      (kKeyMaskCtrl | kKeyMaskShift | kKeyMaskAlt | kKeyMaskRightCommand | kKeyMaskPeriod),
+      IOHIDEventService::debugActionSysdiagnose,
+      (void*)kHIDUsage_KeyboardPeriod
     },
-    { (kKeyMaskCtrl | kKeyMaskShift | kKeyMaskAlt | kKeyMaskRightCommand | kKeyMaskComma),
+    { false,
+      (kKeyMaskCtrl | kKeyMaskShift | kKeyMaskAlt | kKeyMaskLeftCommand | kKeyMaskComma),
       IOHIDEventService::debugActionSysdiagnose,
       (void*)kHIDUsage_KeyboardComma
     },
-    { (kKeyMaskCtrl | kKeyMaskShift | kKeyMaskAlt | kKeyMaskLeftCommand | kKeyMaskSlash),
-    IOHIDEventService::debugActionSysdiagnose,
-    (void*)kHIDUsage_KeyboardSlash
+    { false,
+      (kKeyMaskCtrl | kKeyMaskShift | kKeyMaskAlt | kKeyMaskRightCommand | kKeyMaskComma),
+      IOHIDEventService::debugActionSysdiagnose,
+      (void*)kHIDUsage_KeyboardComma
     },
-    { (kKeyMaskCtrl | kKeyMaskShift | kKeyMaskAlt | kKeyMaskRightCommand | kKeyMaskSlash),
+    { false,
+      (kKeyMaskCtrl | kKeyMaskShift | kKeyMaskAlt | kKeyMaskLeftCommand | kKeyMaskSlash),
       IOHIDEventService::debugActionSysdiagnose,
       (void*)kHIDUsage_KeyboardSlash
     },
-    { (kKeyMaskCtrl | kKeyMaskShift | kKeyMaskAlt | kKeyMaskLeftCommand | kKeyMaskEsc),
-    IOHIDEventService::debugActionNMI,
-    NULL
+    { false,
+      (kKeyMaskCtrl | kKeyMaskShift | kKeyMaskAlt | kKeyMaskRightCommand | kKeyMaskSlash),
+      IOHIDEventService::debugActionSysdiagnose,
+      (void*)kHIDUsage_KeyboardSlash
     },
-    { (kKeyMaskCtrl | kKeyMaskShift | kKeyMaskAlt | kKeyMaskRightCommand | kKeyMaskEsc),
+    { false,
+      (kKeyMaskCtrl | kKeyMaskShift | kKeyMaskAlt | kKeyMaskLeftCommand | kKeyMaskEsc),
       IOHIDEventService::debugActionNMI,
-      NULL
+      (void*)(kKeyMaskCtrl | kKeyMaskShift | kKeyMaskAlt | kKeyMaskLeftCommand | kKeyMaskEsc)
     },
-    { (kKeyMaskLeftCommand | kKeyMaskRightCommand | kKeyMaskDelete),
+    { false,
+      (kKeyMaskCtrl | kKeyMaskShift | kKeyMaskAlt | kKeyMaskRightCommand | kKeyMaskEsc),
       IOHIDEventService::debugActionNMI,
-      NULL
+      (void*)(kKeyMaskCtrl | kKeyMaskShift | kKeyMaskAlt | kKeyMaskRightCommand | kKeyMaskEsc)
     },
-    { kKeyMaskPower,
+    { false,
+      (kKeyMaskLeftCommand | kKeyMaskRightCommand | kKeyMaskDelete),
+      IOHIDEventService::debugActionNMI,
+      (void*)(kKeyMaskLeftCommand | kKeyMaskRightCommand | kKeyMaskDelete)
+    },
+    { true,
+      kKeyMaskPower,
       IOHIDEventService::powerButtonNMI,
       NULL
     }
@@ -1442,8 +1481,24 @@ bool IOHIDEventService::isPowerButtonNmiEnabled () const {
 // IOHIDEventService::debugActionNMI
 //====================================================================================================
 
-void IOHIDEventService::debugActionNMI (IOHIDEventService *self __unused, void * parameter __unused) {
-  PE_enter_debugger("HID: Triggering NMI");
+void IOHIDEventService::debugActionNMI (IOHIDEventService *self __unused, void * parameter) {
+    UInt32 pressedKeyMask = (UInt32)(uintptr_t)parameter;
+    const char * panicString;
+    switch (pressedKeyMask) {
+        case kKeyMaskCtrl | kKeyMaskShift | kKeyMaskAlt | kKeyMaskLeftCommand | kKeyMaskEsc:
+            panicString = "HID: Triggering NMI (Ctrl + Shift + Option + Left Command + Esc)";
+            break;
+        case kKeyMaskCtrl | kKeyMaskShift | kKeyMaskAlt | kKeyMaskRightCommand | kKeyMaskEsc:
+            panicString = "HID: Triggering NMI (Ctrl + Shift + Option + Right Command + Esc)";
+            break;
+        case kKeyMaskLeftCommand | kKeyMaskRightCommand | kKeyMaskDelete:
+            panicString = "HID: Triggering NMI (Left Command + Right Command + Delete)";
+            break;
+        default:
+            panicString = "HID: Triggering NMI";
+            break;
+    }
+    PE_enter_debugger(panicString);
 }
 
 //====================================================================================================
@@ -1456,6 +1511,7 @@ void IOHIDEventService::powerButtonNMI (IOHIDEventService *self, void * paramete
     }
 }
 
+#define SYSDIAGNOSE_FULL_MASK (1 << 31)
 //====================================================================================================
 // IOHIDEventService::debugActionSysdiagnose
 //====================================================================================================
@@ -1465,7 +1521,6 @@ void IOHIDEventService::debugActionSysdiagnose (IOHIDEventService *self __unused
   sysdiagnose_notify_user(keyCode);
   HIDLog("HID: Posted stackshot event 0x%08x", keyCode);
 }
-
 
 //====================================================================================================
 // IOHIDEventService::dispatchKeyboardEvent
@@ -2225,12 +2280,30 @@ void IOHIDEventService::dispatchEvent(IOHIDEvent * event, IOOptionBits options)
     
     if (event->getType() == kIOHIDEventTypeKeyboard &&
         event->getIntegerValue(kIOHIDEventFieldKeyboardDown)) {
-        _sleepDisplayTickle(this);
+        OSObject *obj = copyProperty(kIOHIDRMDeviceStateKey);
+        OSString *stateString = OSDynamicCast(OSString, obj);
+        HIDRMDeviceState state = kHIDRMDeviceStateUnknown;
+
+        if (stateString) {
+            HIDServiceLogDebug("HIDRMDeviceState: %s", stateString->getCStringNoCopy());
+            if (stateString->isEqualTo("Allowed")) {
+                state = kHIDRMDeviceStateAllowed;
+            } else if (stateString->isEqualTo("Denied")) {
+                state = kHIDRMDeviceStateDenied;
+            } else if (stateString->isEqualTo("Approving")) {
+                state = kHIDRMDeviceStateApproving;
+            }
+        }
+        OSSafeReleaseNULL(obj);
+
+        if (state != kHIDRMDeviceStateDenied) {
+            _sleepDisplayTickle(this);
+        }
     }
     
     clock_get_uptime(&currentTime);
     
-    IOHID_DEBUG(kIOHIDDebugCode_DispatchHIDEvent, event->getTimeStamp(), currentTime, options, getRegistryEntryID());
+    IOHID_DEBUG(kIOHIDDebugCode_DispatchHIDEvent, event->getTimeStampOfType(kIOHIDEventTimestampTypeDefault), currentTime, options | event->getOptions() & kIOHIDEventOptionContinuousTime, getRegistryEntryID());
     
     if (_debugMask & kIOHIDDebugPerfEvent) {
         IOHIDEventPerfData data = {currentTime, 0, 0, 0};
@@ -2393,12 +2466,12 @@ IOReturn  IOHIDEventService::newUserClient (
 
 IOReturn IOHIDEventService::message( UInt32 type, IOService * provider,  void * argument)
 {
+    IOReturn result = kIOReturnSuccess;
 
-    IOReturn result;
     if (type == kIOMessageServiceIsRequestingClose) {
-        messageClients(type, argument);
+        result = messageClients(type, argument);
     }
-    result = super::message(type, provider, argument);
+
     return result;
 }
 
@@ -2474,7 +2547,7 @@ void IOHIDEventService::dispatchExtendedGameControllerEventWithThumbstickButtons
                                                                                 IOOptionBits                    options)
 {
     IOHIDEvent * event = IOHIDEvent::extendedGameControllerEvent(timeStamp, dpadUp, dpadDown, dpadLeft, dpadRight, faceX, faceY, faceA, faceB, shoulderL1, shoulderR1, shoulderL2, shoulderR2, joystickX, joystickY, joystickZ, joystickRz, options);
-    
+
     if (event) {
         event->setIntegerValue(kIOHIDEventFieldGameControllerThumbstickButtonRight, thumbstickButtonRight);
         event->setIntegerValue(kIOHIDEventFieldGameControllerThumbstickButtonLeft, thumbstickButtonLeft);
@@ -2555,16 +2628,22 @@ void IOHIDEventService::dispatchKeyboardEvent(AbsoluteTime                timeSt
     if ( ! _readyForInputReports )
         return;
     IOHIDEvent * event = NULL;
+    UInt32 debugMask = 0;
+    OSBoundedArrayRef<Key> keys(&(_keyboard.pressedKeys[0]), (sizeof(_keyboard.pressedKeys)/sizeof(_keyboard.pressedKeys[0])));
+    
+    __Require_Action(!(options & kIOHIDEventOptionSynthetic), dispatch, HIDServiceLogInfo("Ignoring synthetic event for keychord"));
 
-    for (unsigned int index = 0 ; index < (sizeof(_keyboard.pressedKeys)/sizeof(_keyboard.pressedKeys[0])); index++) {
+    __Require_Quiet(usagePage != kHIDPage_KeyboardOrKeypad || usage != kHIDUsage_KeyboardPower, dispatch);
+
+    for ( Key &key : keys ) {
         if (value) {
-            if (!_keyboard.pressedKeys[index].isValid()) {
-                _keyboard.pressedKeys[index] = Key (usagePage, usage);
+            if (!key.isValid()) {
+                key = Key (usagePage, usage);
                 break;
             }
         } else {
-            if (_keyboard.pressedKeys[index].usage() == usage && _keyboard.pressedKeys[index].usagePage() == usagePage) {
-                _keyboard.pressedKeys[index] = Key (0, 0);
+            if (key.usage() == usage && key.usagePage() == usagePage) {
+                key = Key (0, 0);
                 break;
             }
         }
@@ -2572,13 +2651,14 @@ void IOHIDEventService::dispatchKeyboardEvent(AbsoluteTime                timeSt
 
     _keyboard.pressedKeysMask = 0;
 
-    for (unsigned int index = 0 ; index < (sizeof(_keyboard.pressedKeys)/sizeof(_keyboard.pressedKeys[0])); index++) {
+    for ( Key &key : keys ) {
         uint32_t maskForKey = 0;
-        if (_keyboard.pressedKeys[index].isValid()) {
+        if (key.isValid()) {
             maskForKey = kKeyMaskUnknown;
-            for (unsigned int i = 0 ; i < (sizeof(keyMonitorTable)/sizeof(keyMonitorTable[0])); i++) {
-                if (keyMonitorTable[i].key == _keyboard.pressedKeys[index]) {
-                    maskForKey = keyMonitorTable[i].mask;
+            OSBoundedArrayRef<KeyValueMask> keyMonitors(&(keyMonitorTable[0]), (sizeof(keyMonitorTable)/sizeof(keyMonitorTable[0])));
+            for ( KeyValueMask keyMonitor : keyMonitors ) {
+                if (keyMonitor.key == key) {
+                    maskForKey = keyMonitor.mask;
                     break;
                 }
             }
@@ -2586,25 +2666,31 @@ void IOHIDEventService::dispatchKeyboardEvent(AbsoluteTime                timeSt
         _keyboard.pressedKeysMask |= maskForKey;
     }
 
-    uint32_t debugMask = (_keyboard.pressedKeysMask & kKeyMaskUnknown) ? 0 : _keyboard.pressedKeysMask;
+    debugMask = (_keyboard.pressedKeysMask & kKeyMaskUnknown) ? 0 : _keyboard.pressedKeysMask;
+    
 
     if (debugMask && value != 0) {
-        for (unsigned int index = 0 ; index < (sizeof(debugKeyActionTable)/sizeof(debugKeyActionTable[0])); index++) {
+        OSBoundedArrayRef<DebugKeyAction> debugKeys(&(debugKeyActionTable[0]), (sizeof(debugKeyActionTable)/sizeof(debugKeyActionTable[0])));
+        for ( DebugKeyAction debugKey : debugKeys ) {
+            bool maskSet = debugKey.mask == debugMask;
+            bool requiresDebugBootArg = debugKey.debugArgRequired;
 
-            if (debugKeyActionTable[index].mask == debugMask && ((debugMask != kKeyMaskPower) || ((debugMask == kKeyMaskPower) && isPowerButtonNmiEnabled()))) {
-                HIDLogError ("HID: taking action for debug key mask %x", debugMask);
-                debugKeyActionTable[index].action(this, debugKeyActionTable[index].parameter);
+            if (maskSet && (!requiresDebugBootArg || (requiresDebugBootArg && isPowerButtonNmiEnabled()))) {
+                HIDLogError ("HID: taking action for debug key mask %x", (unsigned int)debugMask);
+                debugKey.action(this, debugKey.parameter);
                 return;
             }
         }
     }
 
+dispatch:
 
     event = IOHIDEvent::keyboardEvent(timeStamp, usagePage, usage, (value!=0), pressCount, longPress, clickSpeed, options);
     if ( event ) {
         dispatchEvent(event);
         event->release();
     }
+
 
     if (_keyboardShim != kLegacyShimDisabled) {
 
@@ -2636,19 +2722,207 @@ void IOHIDEventService::dispatchKeyboardEvent(AbsoluteTime                timeSt
 
 }
 
-OSMetaClassDefineReservedUnused(IOHIDEventService, 24);
-OSMetaClassDefineReservedUnused(IOHIDEventService, 25);
-OSMetaClassDefineReservedUnused(IOHIDEventService, 26);
-OSMetaClassDefineReservedUnused(IOHIDEventService, 27);
-OSMetaClassDefineReservedUnused(IOHIDEventService, 28);
+//====================================================================================================
+// IOHIDEventService::completeCopyEvent
+//====================================================================================================
+OSMetaClassDefineReservedUsed(IOHIDEventService, 24);
+void IOHIDEventService::completeCopyEvent(OSAction * action, IOHIDEvent * event, uint64_t context)
+{
+    
+}
+
+
+OSMetaClassDefineReservedUsed(IOHIDEventService, 25);
+void IOHIDEventService::completeSetProperties(OSAction *, IOReturn status, uint64_t context)
+{
+
+}
+
+OSMetaClassDefineReservedUsed(IOHIDEventService, 26);
+void IOHIDEventService::completeSetLED(OSAction * __unused action, IOReturn __unused status, uint64_t __unused context)
+{
+
+}
+
+//==============================================================================
+// IOHIDEventService::dispatchExtendedGameControllerEventWithOptionalButtons
+//==============================================================================
+OSMetaClassDefineReservedUsed(IOHIDEventService, 27);
+void IOHIDEventService::dispatchExtendedGameControllerEventWithOptionalButtons(
+                                                                                AbsoluteTime                    timeStamp,
+                                                                                IOFixed                         dpadUp,
+                                                                                IOFixed                         dpadDown,
+                                                                                IOFixed                         dpadLeft,
+                                                                                IOFixed                         dpadRight,
+                                                                                IOFixed                         faceX,
+                                                                                IOFixed                         faceY,
+                                                                                IOFixed                         faceA,
+                                                                                IOFixed                         faceB,
+                                                                                IOFixed                         shoulderL1,
+                                                                                IOFixed                         shoulderR1,
+                                                                                IOFixed                         shoulderL2,
+                                                                                IOFixed                         shoulderR2,
+                                                                                IOFixed                         joystickX,
+                                                                                IOFixed                         joystickY,
+                                                                                IOFixed                         joystickZ,
+                                                                                IOFixed                         joystickRz,
+                                                                                boolean_t                       thumbstickButtonLeft,
+                                                                                boolean_t                       thumbstickButtonRight,
+                                                                                IOFixed                         buttonL4,
+                                                                                IOFixed                         buttonR4,
+                                                                                IOFixed                         buttonL5,
+                                                                                IOFixed                         buttonR5,
+                                                                                IOOptionBits                    options)
+{
+    return;
+}
+
+OSMetaClassDefineReservedUsed(IOHIDEventService, 28);
+void IOHIDEventService::dispatchExtendedGameControllerEventWithOptionalBottomButtons(
+                                                                AbsoluteTime                    timeStamp,
+                                                                IOFixed                         dpadUp,
+                                                                IOFixed                         dpadDown,
+                                                                IOFixed                         dpadLeft,
+                                                                IOFixed                         dpadRight,
+                                                                IOFixed                         faceX,
+                                                                IOFixed                         faceY,
+                                                                IOFixed                         faceA,
+                                                                IOFixed                         faceB,
+                                                                IOFixed                         shoulderL1,
+                                                                IOFixed                         shoulderR1,
+                                                                IOFixed                         shoulderL2,
+                                                                IOFixed                         shoulderR2,
+                                                                IOFixed                         joystickX,
+                                                                IOFixed                         joystickY,
+                                                                IOFixed                         joystickZ,
+                                                                IOFixed                         joystickRz,
+                                                                boolean_t                       thumbstickButtonLeft,
+                                                                boolean_t                       thumbstickButtonRight,
+                                                                IOFixed                         buttonL4,
+                                                                IOFixed                         buttonR4,
+                                                                IOFixed                         buttonM1,
+                                                                IOFixed                         buttonM2,
+                                                                IOFixed                         buttonM3,
+                                                                IOFixed                         buttonM4,
+                                                                IOOptionBits                    options)
+{
+    IOHIDEvent * event = IOHIDEvent::extendedGameControllerEventWithOptionalButtons(timeStamp, dpadUp, dpadDown, dpadLeft, dpadRight, faceX, faceY, faceA, faceB, shoulderL1, shoulderR1, shoulderL2, shoulderR2, joystickX, joystickY, joystickZ, joystickRz, thumbstickButtonLeft, thumbstickButtonRight, buttonL4, buttonR4, buttonM1, buttonM2, buttonM3, buttonM4, options);
+    
+    if (event) {
+        dispatchEvent(event);
+        event->release();
+    }
+}
+
 OSMetaClassDefineReservedUnused(IOHIDEventService, 29);
 OSMetaClassDefineReservedUnused(IOHIDEventService, 30);
 OSMetaClassDefineReservedUnused(IOHIDEventService, 31);
 
+//====================================================================================================
+// IOHIDEventService::calculatePowerButtonNmiSupport
+//====================================================================================================
+void IOHIDEventService::calculatePowerButtonNmiSupport()
+{
+    _powerButtonNmi = false;
+
+    // Figure out whether the power button should trigger an NMI (i.e. a panic)
+    UInt32 debugFlags = 0;
+    if (PE_parse_boot_argn("debug", &debugFlags, sizeof(debugFlags))) {
+        if ((debugFlags & DB_NMI) && (debugFlags & DB_NMI_BTN_ENA)) {
+            _powerButtonNmi = true;
+        }
+    }
+}
+
+
+//====================================================================================================
+// IOHIDEventService::calculateLegacyShimSupport
+//====================================================================================================
+void IOHIDEventService::calculateLegacyShimSupport()
+{
+    int legacy_shim;
+    if (!PE_parse_boot_argn("hid-legacy-shim", &legacy_shim, sizeof (legacy_shim))) {
+        legacy_shim = 0;
+    }
+
+    if (legacy_shim) {
+        _keyboardShim  = kLegacyShimEnabled;
+#ifdef POINTING_SHIM_SUPPORT
+        _pointingShim  = kLegacyShimEnabled;
+#endif
+    }
+    else {
+        boolean_t singleUser = isSingleUser();
+        _keyboardShim = singleUser ? kLegacyShimEnabledForSingleUserMode : kLegacyShimDisabled;
+#ifdef POINTING_SHIM_SUPPORT
+        _pointingShim = kLegacyShimDisabled;
+#endif
+    }
+}
+
+//====================================================================================================
+// IOHIDEventService::publishProperties
+//====================================================================================================
+void IOHIDEventService::publishProperties()
+{
+    const struct {
+        char const * key;
+        OSMetaClass const * const type;
+    } properties[] = {
+        { .key = "BootProtocol",                        .type = OSTypeID(OSNumber)  },
+        { .key = kIOHIDPhysicalDeviceUniqueIDKey,       .type = OSTypeID(OSString)  },
+        { .key = kIOHIDBuiltInKey,                      .type = OSTypeID(OSBoolean) },
+        { .key = kIOHIDProtectedAccessKey,              .type = OSTypeID(OSBoolean) },
+        { .key = kIOHIDPointerAccelerationSupportKey,   .type = OSTypeID(OSBoolean) },
+        { .key = kIOHIDScrollAccelerationSupportKey,    .type = OSTypeID(OSBoolean) },
+        { .key = kIOHIDSupportsIOFastPathKey,           .type = OSTypeID(OSBoolean) },
+        { .key = kIOHIDSpatialBluetoothAccessoryKey,    .type = OSTypeID(OSBoolean) },
+        { .key = kIOUniformTypeIdentifiersKey,          .type = OSTypeID(OSObject)  },
+    };
+    const size_t count = sizeof(properties) / sizeof(properties[0]);
+
+    for (size_t i = 0; i < count; ++i) {
+        OSObject * object = _provider->copyProperty(properties[i].key);
+        if (safeMetaCast(object, properties[i].type)) {
+            setProperty(properties[i].key, object);
+        }
+        OSSafeReleaseNULL(object);
+    }
+}
+
+//====================================================================================================
+// IOHIDEventService::getBootProtocol
+//====================================================================================================
+UInt32 IOHIDEventService::getBootProtocol()
+{
+    UInt32 bootProtocol = 0;
+
+    OSObject * obj = copyProperty("BootProtocol");
+    OSNumber * number = OSDynamicCast(OSNumber, obj);
+    if (number) {
+        bootProtocol = number->unsigned32BitValue();
+    }
+    OSSafeReleaseNULL(obj);
+
+    return bootProtocol;
+}
 
 #pragma clang diagnostic ignored "-Wunused-parameter"
 
 #include <IOKit/IOUserServer.h>
+
+kern_return_t
+IMPL(IOHIDEventService, Start)
+{
+    return kIOReturnSuccess;
+}
+
+kern_return_t
+IMPL(IOHIDEventService, Stop)
+{
+    return kIOReturnSuccess;
+}
+
 
 kern_return_t
 IMPL(IOHIDEventService, _Start)
@@ -2755,10 +3029,70 @@ IMPL(IOHIDEventService, EventAvailable)
     
     if (event && !isInactive()) {
         dispatchEvent(event);
-        event->release();
         ret = kIOReturnSuccess;
     } else {
         HIDServiceLogError("Failed to create event");
     }
+
+    OSSafeReleaseNULL(event);
     return ret;
+}
+
+void
+IMPL(IOHIDEventService, _CopyEvent)
+{
+
+}
+
+void
+IMPL(IOHIDEventService, _CompleteCopyEvent)
+{
+    IOHIDEvent *event = NULL;
+    if (eventBuffer) {
+        event = IOHIDEvent::withBytes(eventBuffer->getBytesNoCopy(), eventBuffer->getLength());
+    }
+    completeCopyEvent(action, event, context);
+    OSSafeReleaseNULL(event);
+}
+
+kern_return_t
+IMPL(IOHIDEventService, handleCopyMatchingEvent)
+{
+    return kIOReturnSuccess;
+}
+
+kern_return_t
+IMPL(IOHIDEventService, SetProperties)
+{
+    return setSystemProperties(properties);
+}
+
+void
+IMPL(IOHIDEventService, _SetUserProperties)
+{
+
+}
+
+void
+IMPL(IOHIDEventService, _CompleteSetProperties)
+{
+    completeSetProperties(action, result, context);
+}
+
+void
+IMPL(IOHIDEventService, _SetLED)
+{
+
+}
+
+kern_return_t
+IMPL(IOHIDEventService, SetLEDState)
+{
+    return kIOReturnUnsupported;
+}
+
+void
+IMPL(IOHIDEventService, _CompleteSetLED)
+{
+    completeSetLED(action, result, context);
 }

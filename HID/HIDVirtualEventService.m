@@ -1,25 +1,21 @@
-//
-//  HIDVirtualEventService.m
-//  HID
-//
-//  Created by ygoryachok on 12/12/18.
-//
+/*!
+ * HIDVirtualEventService.m
+ * HID
+ *
+ * Copyright © 2022 Apple Inc. All rights reserved.
+ */
 
-#import "HIDVirtualEventService.h"
-#import "HIDEventSystemClient.h"
-#import "HIDEventSystemClientPrivate.h"
+#import <HID/HIDVirtualEventService.h>
+#import <HID/HIDVirtualEventService_Internal.h>
+#import <HID/HIDEventSystemClient_Internal.h>
 #import <IOKit/hid/IOHIDEventSystemClient.h>
-#import "HIDServiceClient.h"
-#import "NSError+IOReturn.h"
+#import <HID/HIDServiceClient.h>
+#import <HID/NSError+IOReturn.h>
+#import <IOKit/hid/IOHIDLibPrivate.h>
+#import <stdatomic.h>
+#import <os/assumes.h>
+
 #import "IOHIDPrivateKeys.h"
-
-@interface HIDVirtualEventService ()
-
-@property  HIDEventSystemClient *   client;
-@property  HIDServiceClient *       serviceClient;
-@property  dispatch_queue_t         queue;
-
-@end
 
 @implementation HIDVirtualEventService
 
@@ -37,7 +33,14 @@
     if (!self.client) {
         return nil;
     }
-    
+
+    // set a matching criteria that won't match any services to minimize messages on the mach port
+    // used to handle the virtual service callbacks.
+    [self.client setMatching:@{
+        @(kIOHIDPrimaryUsagePageKey) : @(UINT32_MAX),
+        @(kIOHIDPrimaryUsageKey) : @(UINT32_MAX),
+    }];
+
     return self;
 }
 
@@ -71,10 +74,11 @@ static void  __HIDVirtualServiceNotifyCallback ( void * __unused target, void * 
     
     HIDVirtualServiceNotificationType notificationType;
     switch (type) {
-        case kIOHIDVirtualServiceScheduledWithDispatchQueue:
+        case kIOHIDVirtualServiceOpenedByEventSystem:
             notificationType = HIDVirtualServiceNotificationTypeEnumerated;
             break;
         case kIOHIDVirtualServiceUnScheduledFromDispatchQueue:
+        case kIOHIDVirtualServiceReset:
             notificationType = HIDVirtualServiceNotificationTypeTerminated;
             break;
         default:
@@ -152,6 +156,10 @@ static IOHIDEventRef _Nullable  __HIDVirtualServiceClientCopyMatchingEventCallba
 
 - (void)activate
 {
+
+    typeof (self->_state) state =  atomic_fetch_or(&self->_state, kIOHIDDispatchStateActive);
+    os_assert (state == kIOHIDDispatchStateInactive,  "Invalid dispatch state: %d", state);
+
     [self.client activate];
     
     IOHIDVirtualServiceClientCallbacksV2 callbacks = {
@@ -167,7 +175,7 @@ static IOHIDEventRef _Nullable  __HIDVirtualServiceClientCopyMatchingEventCallba
     };
     
     self.serviceClient = (HIDServiceClient *) CFBridgingRelease(IOHIDVirtualServiceClientCreateWithCallbacks (self.client.client, NULL, (IOHIDVirtualServiceClientCallbacks *)&callbacks,  (__bridge void * _Nullable)(self), NULL));
- 
+    
     __weak HIDVirtualEventService * weakSelf = self;
     HIDBlock thandler = ^{
         __strong HIDVirtualEventService * self_ = weakSelf;
@@ -175,26 +183,40 @@ static IOHIDEventRef _Nullable  __HIDVirtualServiceClientCopyMatchingEventCallba
             [self_.delegate notification:HIDVirtualServiceNotificationTypeTerminated withProperty:nil forService:self_];
         }
     };
-    
-    if (self.serviceClient) {
-        [self.serviceClient setRemovalHandler: thandler];
-    } else {
+
+    if (!self.serviceClient) {
         dispatch_async(self.queue, thandler);
     }
 }
 
 - (void)cancel
 {
+    typeof (self->_state) state =  atomic_fetch_or(&self->_state, kIOHIDDispatchStateCancelled);
+    os_assert (state == kIOHIDDispatchStateActive,  "Invalid dispatch state: %d", state);
+
     [self.client cancel];
+}
+
+- (void)dealloc
+{
+    typeof (self->_state) state = atomic_load(&self->_state);
+    os_assert (state != kIOHIDDispatchStateActive,  "Invalid dispatch state: %d", state);
 }
 
 - (BOOL) dispatchEvent: (HIDEvent *) event
 {
+    if (!self.serviceClient) {
+        return false;
+    }
     return IOHIDVirtualServiceClientDispatchEvent ((__bridge IOHIDServiceClientRef) self.serviceClient, (IOHIDEventRef) event);
 }
 
 - (uint64_t) serviceID
 {
+    if (!self.serviceClient) {
+        return 0;
+    }
+
     NSNumber * senderID = (NSNumber *)IOHIDServiceClientGetRegistryID ((__bridge IOHIDServiceClientRef) self.serviceClient);
     return [senderID unsignedLongLongValue];
 }

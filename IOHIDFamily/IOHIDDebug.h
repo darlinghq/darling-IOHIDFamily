@@ -13,25 +13,14 @@
 
 typedef enum {
     kHIDLogCategoryDefault,
-    kHIDLogUPS,
-    kHIDLogActivity,
-    kHIDLogServicePlugin,
+    kHIDLogCategoryOversized,
     kHIDLogCategoryCount
 } HIDLogCategory;
 
-static inline os_log_t _HIDLogCategory(HIDLogCategory category)
-{
-    static os_log_t log[kHIDLogCategoryCount] = { 0 };
-    
-    if (!log[0]) {
-        log[kHIDLogCategoryDefault] = os_log_create("com.apple.iohid", "default");
-        log[kHIDLogUPS]             = os_log_create("com.apple.iohid", "ups");
-        log[kHIDLogActivity]        = os_log_create("com.apple.iohid", "activity");
-        log[kHIDLogServicePlugin]   = os_log_create("com.apple.iohid", "serviceplugin");
-    }
-    
-    return log[category];
-}
+__BEGIN_DECLS
+// noinline to reduce binary size
+os_log_t _HIDLogCategory(HIDLogCategory category) __attribute__ ((noinline));
+__END_DECLS
 
 #define HIDLog(fmt, ...)        os_log(_HIDLogCategory(kHIDLogCategoryDefault), fmt "\n", ##__VA_ARGS__)
 #define HIDLogError(fmt, ...)   os_log_error(_HIDLogCategory(kHIDLogCategoryDefault), fmt "\n", ##__VA_ARGS__)
@@ -45,19 +34,8 @@ static inline os_log_t _HIDLogCategory(HIDLogCategory category)
 #define HIDServiceLogInfo(fmt, ...)    HIDLogInfo("%s:0x%llx " fmt "\n", getName(), getRegistryEntryID(), ##__VA_ARGS__)
 #define HIDServiceLogDebug(fmt, ...)   HIDLogDebug("%s:0x%llx " fmt "\n", getName(), getRegistryEntryID(), ##__VA_ARGS__)
 
-#define UPSLog(fmt, ...)        os_log(_HIDLogCategory(kHIDLogUPS), fmt, ##__VA_ARGS__)
-#define UPSLogError(fmt, ...)   os_log_error(_HIDLogCategory(kHIDLogUPS), fmt, ##__VA_ARGS__)
-#define UPSLogDebug(fmt, ...)   os_log_debug(_HIDLogCategory(kHIDLogUPS), fmt, ##__VA_ARGS__)
-
-#define HIDLogActivityDebug(fmt, ...)   os_log_debug(_HIDLogCategory(kHIDLogActivity), fmt, ##__VA_ARGS__)
-
-
-typedef enum {
-    kHIDTraceGetReport = 1,
-    kHIDTraceSetReport,
-    kHIDTraceHandleReport,
-} HIDTraceFunctionType;
-
+#define HIDOversizedLog(fmt, ...)     os_log(_HIDLogCategory(kHIDLogCategoryOversized), fmt "\n", ##__VA_ARGS__)
+#define HIDOversizedLogInfo(fmt, ...) os_log_info(_HIDLogCategory(kHIDLogCategoryOversized), fmt "\n", ##__VA_ARGS__)
 
 #endif /* IOHIDDebug_h */
 

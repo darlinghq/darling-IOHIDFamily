@@ -66,6 +66,18 @@ typedef struct _IOHIDAxisEventData {
     IOHIDAXISEVENT_BASE;
 } IOHIDAxisEventData;
 
+#define IOHIDDOUBLEAXISEVENT_BASE     \
+    struct {                    \
+        IOHIDDouble x;              \
+        IOHIDDouble y;              \
+        IOHIDDouble z;              \
+    } position;
+
+typedef struct _IOHIDDoubleAxisEventData {
+    IOHIDEVENT_BASE;                            
+    IOHIDDOUBLEAXISEVENT_BASE;
+} IOHIDDoubleAxisEventData;
+
 typedef struct _IOHIDMotionEventData {
     IOHIDEVENT_BASE;                            // options = kHIDAxisRelative
     IOHIDAXISEVENT_BASE;
@@ -132,15 +144,15 @@ enum {
 /*!
  @typedef    IOHIDSystemQueueElement
  @abstract   Memory structure defining the layout of each event queue element
- @discussion The IOHIDEventQueueElement represents a portion of mememory in the
+ @discussion The IOHIDEventQueueElement represents a portion of memory in the
  new IOHIDEventQueue.  It is possible that a event queue element
  can contain multiple interpretations of a given event.  The first
  event is always considered the primary event.
  @field      timeStamp   Time at which event was dispatched
  @field      senderID    RegistryID of sending service
- @field      options     Options for further developement
+ @field      options     Options for further development
  @field      eventCount  The number of events contained in this transaction
- @field      payload     Begining offset of contiguous mememory that contains the
+ @field      payload     Beginning offset of contiguous memory that contains the
  pertinent attribute and event data
  */
 typedef struct  __attribute__((packed,,aligned(4))) _IOHIDSystemQueueElement {
@@ -232,15 +244,21 @@ typedef struct  __attribute__((packed,,aligned(4))) _IOHIDSystemQueueElement {
         value  = (((IOHIDDigitizerEventData*)event)->eventMask & kIOHIDDigitizerEventEstimatedAltitude) ? kIOHIDDigitizerEventUpdateAltitudeMask : 0; \
         value |= (((IOHIDDigitizerEventData*)event)->eventMask & kIOHIDDigitizerEventEstimatedAzimuth) ? kIOHIDDigitizerEventUpdateAzimuthMask : 0;   \
         value |= (((IOHIDDigitizerEventData*)event)->eventMask & kIOHIDDigitizerEventEstimatedPressure) ? kIOHIDDigitizerEventUpdatePressureMask : 0; \
+        value |= (((IOHIDDigitizerEventData*)event)->eventMask & kIOHIDDigitizerEventEstimatedRoll) ? kIOHIDDigitizerEventUpdateRollMask : 0; \
         break;                                                                                                               \
     }                                                                                                                        \
     _IOHIDUnknowDefaultField(event, field)
 
 #define _IOHIDDigitizerSetSynthesizedFieldsAsIntegerMacro(event, field)                                                      \
     case kIOHIDEventFieldDigitizerEstimatedMask: {                                                                           \
-        ((IOHIDDigitizerEventData*)event)->eventMask |= ((value & kIOHIDDigitizerEventUpdateAltitudeMask) ? kIOHIDDigitizerEventEstimatedAltitude : 0); \
-        ((IOHIDDigitizerEventData*)event)->eventMask |= ((value & kIOHIDDigitizerEventUpdateAzimuthMask) ? kIOHIDDigitizerEventEstimatedAzimuth : 0); \
-        ((IOHIDDigitizerEventData*)event)->eventMask |= ((value & kIOHIDDigitizerEventUpdatePressureMask) ? kIOHIDDigitizerEventEstimatedPressure : 0); \
+        ((IOHIDDigitizerEventData*)event)->eventMask = (((IOHIDDigitizerEventData*)event)->eventMask & ~kIOHIDDigitizerEventEstimatedAltitude) | \
+                                                 ((value & kIOHIDDigitizerEventUpdateAltitudeMask) ? kIOHIDDigitizerEventEstimatedAltitude : 0); \
+        ((IOHIDDigitizerEventData*)event)->eventMask = (((IOHIDDigitizerEventData*)event)->eventMask & ~kIOHIDDigitizerEventEstimatedAzimuth) |  \
+                                                   ((value & kIOHIDDigitizerEventUpdateAzimuthMask) ? kIOHIDDigitizerEventEstimatedAzimuth : 0); \
+        ((IOHIDDigitizerEventData*)event)->eventMask = (((IOHIDDigitizerEventData*)event)->eventMask & ~kIOHIDDigitizerEventEstimatedPressure) | \
+                                                 ((value & kIOHIDDigitizerEventUpdatePressureMask) ? kIOHIDDigitizerEventEstimatedPressure : 0); \
+        ((IOHIDDigitizerEventData*)event)->eventMask = (((IOHIDDigitizerEventData*)event)->eventMask & ~kIOHIDDigitizerEventEstimatedRoll) | \
+                                                 ((value & kIOHIDDigitizerEventUpdateRollMask) ? kIOHIDDigitizerEventEstimatedRoll : 0);     \
         break;                                                                                                               \
     }                                                                                                                        \
     _IOHIDUnknowDefaultField(event, field)

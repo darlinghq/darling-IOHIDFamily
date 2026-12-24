@@ -14,7 +14,6 @@
 #endif
 
 #include <memory>
-#include <WirelessDiagnostics/AWDServerConnection.h>
 
 
 class IOHIDEventSystemStatistics
@@ -47,23 +46,18 @@ private:
     
     dispatch_queue_t            _dispatch_queue;
     dispatch_source_t           _pending_source;
+
+    mach_timebase_info_data_t   _timeInfo;
     
     typedef struct {
         uint32_t                    home_wake;
+        uint32_t                    home_action;
         uint32_t                    power_wake;
         uint32_t                    power_sleep;
-        uint32_t                    high_latency;
     } Buttons;
-
-    typedef struct {
-        uint32_t					accel_count;
-        uint32_t					gyro_count;
-        uint32_t					mag_count;
-        uint32_t					pressure_count;
-        uint32_t					devmotion_count;
-    } MotionStats;
     
     typedef struct {
+        uint32_t                    enumeration_count;
         uint32_t                    character_count;
         uint32_t                    symbol_count;
         uint32_t                    spacebar_count;
@@ -73,30 +67,23 @@ private:
     } KeyStats;
     
     typedef struct {
-        uint32_t                    open_count;
-        uint32_t                    close_count;
-        uint32_t                    toggled_50ms;
-        uint32_t                    toggled_50_100ms;
-        uint32_t                    toggled_100_250ms;
-        uint32_t                    toggled_250_500ms;
-        uint32_t                    toggled_500_1000ms;
-        uint32_t                    unknownStateEnter;
-        uint32_t                    unknownStateExit;
-    } HESStats;
+        uint32_t                    press_count;
+        uint32_t                    rotation_clockwise;
+        int32_t                     rotation_counterclockwise;
+        bool                        updated;
+    } CrownStats;
 
     Buttons _pending_buttons;
-    MotionStats _pending_motionstats;
-    uint64_t _last_motionstat_ts;
     KeyStats _pending_keystats;
-    HESStats _pending_hesstats;
+    CrownStats _pending_crownstats;
     
     CFMutableSetRef             _keyServices;
-    CFMutableSetRef             _hesServices;
-    
+    CFMutableDictionaryRef      _multiPressServices;
+    IOHIDServiceRef             _crownService;
+    IOHIDServiceRef             _buttonService;
+
     IOHIDEventRef               _attachEvent;
-    
-    std::shared_ptr<awd::AWDServerConnection> _awdConnection;
-    
+        
 private:
     static IOHIDSessionFilterPlugInInterface sIOHIDEventSystemStatisticsFtbl;
     static HRESULT QueryInterface( void *self, REFIID iid, LPVOID *ppv );
@@ -109,6 +96,11 @@ private:
     static void close(void * self, IOHIDSessionRef inSession, IOOptionBits options);
     static void registerService(void * self, IOHIDServiceRef service);
     static void unregisterService(void * self, IOHIDServiceRef service);
+
+    void registerKeyboardService(IOHIDServiceRef service);
+    void registerMultiPressService(IOHIDServiceRef service);
+    void registerCrownService(IOHIDServiceRef service);
+    void registerButtonService(IOHIDServiceRef service);
     
     static void scheduleWithDispatchQueue(void * self, dispatch_queue_t queue);
     static void unscheduleFromDispatchQueue(void * self, dispatch_queue_t queue);
@@ -117,9 +109,7 @@ private:
 
     static void handlePendingStats(void * self);
     
-    bool collectMotionStats(IOHIDServiceRef sender, IOHIDEventRef event);
     bool collectKeyStats(IOHIDServiceRef sender, IOHIDEventRef event);
-    bool collectHESStats(IOHIDServiceRef sender, IOHIDEventRef event);
     
     static bool isCharacterKey(uint16_t usagePage, uint16_t usage);
     static bool isSymbolKey(uint16_t usagePage, uint16_t usage);

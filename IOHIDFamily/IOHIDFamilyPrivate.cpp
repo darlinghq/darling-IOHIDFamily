@@ -27,6 +27,8 @@
 #include "OSStackRetain.h"
 #include "IOHIDPrivateKeys.h"
 #include "IOHIDDebug.h"
+#include <IOKit/IOKitKeys.h>
+#include <libkern/OSKextLib.h>
 
 #define kHIDTransport1ScoreIncrement        1000
 #define kHIDTransport2ScoreIncrement        2000
@@ -39,6 +41,7 @@
 #define kHIDVendor2ArrayMaskScoreIncrement  925
 #define kHIDVendor3ScoreIncrement           100
 
+#define kAppleBundleIdentifier              "com.apple."
 
 IOFixed getFixedValue(uint32_t value, uint32_t unit, uint32_t exponent)
 {
@@ -84,6 +87,7 @@ bool CompareProperty( IOService * owner, OSDictionary * matching, const char * k
     OSObject *  value;
     OSObject *  property;
     bool        matches = true;
+
     
     value = matching->getObject( key );
 
@@ -220,11 +224,18 @@ bool CompareProductID( IOService * owner, OSDictionary * matching, SInt32 * scor
     SInt32 arrayScore = 0;
     SInt32 maskScore = 0;
     SInt32 maskArrayScore = 0;
+
+    OSString * str = NULL;
     
     // Compare each of the types of productID matching. Then in order of highest score to least
     // see if we have any hits. Once we find one hit that matches properly then we can return
     // true after incrementing the score.
-    pidMatch = CompareProperty(owner, matching, kIOHIDProductIDKey, &pidScore, kHIDVendor2ScoreIncrement);
+    if ((str = OSDynamicCast(OSString, matching->getObject(kIOHIDProductIDKey))) && str->isEqualTo("*")) {
+        pidMatch = true;
+        pidScore += kHIDVendor2ScoreIncrement;
+    } else {
+        pidMatch = CompareProperty(owner, matching, kIOHIDProductIDKey, &pidScore, kHIDVendor2ScoreIncrement);
+    }
     arrayMatch = CompareNumberPropertyArray(owner, matching, kIOHIDProductIDArrayKey, kIOHIDProductIDKey, &arrayScore, kHIDVendor2ArrayScoreIncrement);
     maskMatch = CompareNumberPropertyMask(owner, matching, kIOHIDProductIDKey, kIOHIDProductIDMaskKey, &maskScore, kHIDVendor2MaskScoreIncrement);
     maskArrayMatch = CompareNumberPropertyArrayWithMask(owner, matching, kIOHIDProductIDArrayKey, kIOHIDProductIDKey, kIOHIDProductIDMaskKey, &maskArrayScore, kHIDVendor2ArrayMaskScoreIncrement);
@@ -371,29 +382,33 @@ bool CompareNumberPropertyArrayWithMask( IOService * owner, OSDictionary * match
 
 bool MatchPropertyTable(IOService * owner, OSDictionary * table, SInt32 * score)
 {
-    bool    match           = true;
-    SInt32  pUScore         = 0;
-    SInt32  pUPScore        = 0;
-    SInt32  useScore        = 0;
-    SInt32  trans1Score     = 0;
-    SInt32  trans2Score     = 0;
-    SInt32  ven1Score       = 0;
-    SInt32  ven2Score       = 0;
-    SInt32  ven3Score       = 0;
-    bool    pUPMatch        = CompareProperty(owner, table, kIOHIDPrimaryUsagePageKey, &pUPScore, kHIDDeviceUsageScoreBase);
-    bool    pUMatch         = CompareProperty(owner, table, kIOHIDPrimaryUsageKey, &pUScore, kHIDDeviceUsageScoreIncrement);
-    bool    useMatch        = CompareDeviceUsagePairs(owner, table, &useScore, kHIDDeviceUsageScoreIncrement);
-    bool    use2Match       = CompareDeviceUsage(owner, table, &useScore, kHIDDeviceUsageScoreIncrement);
-    bool    trans1Match     = CompareProperty(owner, table, kIOHIDTransportKey, &trans1Score, kHIDTransport1ScoreIncrement);
-    bool    trans2Match     = CompareProperty(owner, table, kIOHIDLocationIDKey, &trans2Score, kHIDTransport2ScoreIncrement);
-    bool    venIDMatch      = CompareProperty(owner, table, kIOHIDVendorIDKey, &ven1Score, kHIDVendor1ScoreIncrement);
-    bool    prodIDMatch     = CompareProductID(owner, table, &ven2Score);
-    bool    versNumMatch    = CompareProperty(owner, table, kIOHIDVersionNumberKey, &ven3Score, kHIDVendor3ScoreIncrement);
-    bool    manMatch        = CompareProperty(owner, table, kIOHIDManufacturerKey, &ven3Score, kHIDVendor3ScoreIncrement);
-    bool    serialMatch     = CompareProperty(owner, table, kIOHIDSerialNumberKey, &ven3Score, kHIDVendor3ScoreIncrement);
-    bool    phisicalDeviceUniqueID = CompareProperty(owner, table, kIOHIDPhysicalDeviceUniqueIDKey, &ven3Score, kHIDVendor3ScoreIncrement);
-    bool    bootPMatch      = CompareProperty(owner, table, "BootProtocol", score);
-    // Compare properties.
+    bool       match                  = true;
+    SInt32     pUScore                = 0;
+    SInt32     pUPScore               = 0;
+    SInt32     useScore               = 0;
+    SInt32     trans1Score            = 0;
+    SInt32     trans2Score            = 0;
+    SInt32     ven1Score              = 0;
+    SInt32     ven2Score              = 0;
+    SInt32     ven3Score              = 0;
+    bool       pUPMatch               = CompareProperty(owner, table, kIOHIDPrimaryUsagePageKey, &pUPScore, kHIDDeviceUsageScoreBase);
+    bool       pUMatch                = CompareProperty(owner, table, kIOHIDPrimaryUsageKey, &pUScore, kHIDDeviceUsageScoreIncrement);
+    bool       useMatch               = CompareDeviceUsagePairs(owner, table, &useScore, kHIDDeviceUsageScoreIncrement);
+    bool       use2Match              = CompareDeviceUsage(owner, table, &useScore, kHIDDeviceUsageScoreIncrement);
+    bool       trans1Match            = CompareProperty(owner, table, kIOHIDTransportKey, &trans1Score, kHIDTransport1ScoreIncrement);
+    bool       trans2Match            = CompareProperty(owner, table, kIOHIDLocationIDKey, &trans2Score, kHIDTransport2ScoreIncrement);
+    bool       venIDMatch             = CompareProperty(owner, table, kIOHIDVendorIDKey, &ven1Score, kHIDVendor1ScoreIncrement);
+    bool       prodIDMatch            = CompareProductID(owner, table, &ven2Score);
+    bool       modelMatch             = CompareProperty(owner, table, kIOHIDModelNumberKey, &ven2Score, kHIDVendor2ScoreIncrement);
+    bool       versNumMatch           = CompareProperty(owner, table, kIOHIDVersionNumberKey, &ven3Score, kHIDVendor3ScoreIncrement);
+    bool       manMatch               = CompareProperty(owner, table, kIOHIDManufacturerKey, &ven3Score, kHIDVendor3ScoreIncrement);
+    bool       serialMatch            = CompareProperty(owner, table, kIOHIDSerialNumberKey, &ven3Score, kHIDVendor3ScoreIncrement);
+    bool       phisicalDeviceUniqueID = CompareProperty(owner, table, kIOHIDPhysicalDeviceUniqueIDKey, &ven3Score, kHIDVendor3ScoreIncrement);
+    bool       bootPMatch             = CompareProperty(owner, table, "BootProtocol", score);
+    bool       bundleMatch            = true;
+
+
+   // Compare properties.
     if (!pUPMatch ||
         !pUMatch ||
         !useMatch ||
@@ -402,13 +417,15 @@ bool MatchPropertyTable(IOService * owner, OSDictionary * table, SInt32 * score)
         !trans2Match ||
         !venIDMatch ||
         !prodIDMatch ||
+        !modelMatch ||
         !versNumMatch ||
         !manMatch ||
         !serialMatch ||
         !bootPMatch ||
         !phisicalDeviceUniqueID ||
         (table->getObject("HIDDefaultBehavior") && !owner->getProperty("HIDDefaultBehavior")) ||
-        (table->getObject(kIOHIDCompatibilityInterface) && !owner->getProperty(kIOHIDCompatibilityInterface))
+        (table->getObject(kIOHIDCompatibilityInterface) && !owner->getProperty(kIOHIDCompatibilityInterface)) ||
+        !bundleMatch
         )
     {
         if (score) 
@@ -430,6 +447,30 @@ bool MatchPropertyTable(IOService * owner, OSDictionary * table, SInt32 * score)
     }
 
     return match;
+}
+
+static const char * restrictedKeys[] = {kIOUserClientClassKey, kIOClassKey, kIOProviderClassKey, kIOKitDebugKey, kIOServiceDEXTEntitlementsKey, kIOHIDDevicePrivilegedKey};
+
+bool IsIOHIDRestrictedIOKitProperty(const OSSymbol* key)
+{
+    for (unsigned index = 0; index < sizeof(restrictedKeys)/sizeof(restrictedKeys[0]); ++index) {
+        if (key->isEqualTo(restrictedKeys[index])) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool IsIOHIDRestrictedIOKitPropertyDictionary(const OSDictionary* properties)
+{
+    for (unsigned index = 0; index < sizeof(restrictedKeys)/sizeof(restrictedKeys[0]); ++index) {
+        if (properties->getObject(restrictedKeys[index]) != NULL) {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 void IOHIDSystemActivityTickle(SInt32 nxEventType, IOService *sender)

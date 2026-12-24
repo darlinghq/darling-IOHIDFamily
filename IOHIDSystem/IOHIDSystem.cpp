@@ -286,11 +286,43 @@ hidActivityThread_cb(thread_call_param_t us, thread_call_param_t )
     ((IOHIDSystem *)us)->hidActivityChecker();
 }
 
-typedef struct {
-    IOCommandGate::Action   handler;
-    IOService               *newService;
-}
-IOHIDSystem_notificationData;
+class IOHIDSystem_notificationData : public OSObject
+{
+    using super = OSObject;
+
+    OSDeclareDefaultStructors(IOHIDSystem_notificationData)
+
+public:
+    IOCommandGate::Action   _handler;
+    IOService               *_newService;
+
+    static IOHIDSystem_notificationData * create(IOCommandGate::Action handler, IOService* newService)
+    {
+        IOHIDSystem_notificationData * data = OSTypeAlloc(IOHIDSystem_notificationData);
+        __Require(data, bail);
+        data->init();
+        data->_handler = handler;
+        data->_newService = newService;
+        data->_newService->retain();
+    bail:
+        return data;
+    }
+
+    virtual void runAction(IOHIDSystem *system)
+    {
+        _handler(system, _newService, NULL, NULL, NULL);
+    }
+
+    void free() override
+    {
+        if(_newService)
+            _newService->release();
+
+        super::free();
+    }
+};
+
+OSDefineMetaClassAndStructors(IOHIDSystem_notificationData, OSObject);
 
 #define super IOService
 OSDefineMetaClassAndStructors(IOHIDSystem, IOService);
@@ -396,10 +428,9 @@ bool IOHIDSystem::init(OSDictionary * properties)
     if (!super::init(properties))
         return false;
 
-    _privateData = (ExpansionData*)IOMalloc(sizeof(ExpansionData));
+    _privateData = (ExpansionData*)IOMallocType(ExpansionData);
     if (!_privateData)
         return false;
-    bzero(_privateData, sizeof(ExpansionData));
     _periodicEventNext = kIOHIDSystenDistantFuture;
 
     if (!_cursorHelper.init())
@@ -463,7 +494,7 @@ bool IOHIDSystem::start(IOService * provider)
     OSDictionary    *matchingGraphicsDevice = serviceMatching("IOGraphicsDevice");
     IOServiceMatchingNotificationHandler iohidNotificationHandler = OSMemberFunctionCast(IOServiceMatchingNotificationHandler, this, &IOHIDSystem::genericNotificationHandler);
     
-    require(super::start(provider), exit_early);
+    __Require(super::start(provider), exit_early);
 
     _setScrollCountParameters();
     
@@ -477,13 +508,11 @@ bool IOHIDSystem::start(IOService * provider)
     _delayedNotificationLock = IOLockAlloc();
     _delayedNotificationArray = OSArray::withCapacity(2);
     
-    evScreenSize = sizeof(EvScreen) * EV_MAX_SCREENS;
-    evScreen = (void *) IOMalloc(evScreenSize);
+    evScreen = IONewZero(EvScreen, EV_MAX_SCREENS);
     savedParameters = OSDictionary::withCapacity(4);
     
-    require(evScreen && savedParameters && _delayedNotificationLock && _delayedNotificationArray, exit_early);
+    __Require(evScreen && savedParameters && _delayedNotificationLock && _delayedNotificationArray, exit_early);
     
-    bzero(evScreen, evScreenSize);
     firstWaitCursorFrame = EV_WAITCURSOR;
     maxWaitCursorFrame   = EV_MAXCURSOR;
     createParameters();
@@ -519,22 +548,22 @@ bool IOHIDSystem::start(IOService * provider)
     cmdGate = IOCommandGate::commandGate(this);
     keyboardEQES = IOInterruptEventSource::interruptEventSource(this, (IOInterruptEventSource::Action) &doProcessKeyboardEQ);
     
-    require(workLoop && cmdGate && keyboardEQES, exit_early);
+    __Require(workLoop && cmdGate && keyboardEQES, exit_early);
     
-    require_noerr(workLoop->addEventSource(cmdGate), exit_early);
+    __Require_noErr(workLoop->addEventSource(cmdGate), exit_early);
     // Window Server is doing the work for this. rdar://problem/61334485
 //    require_noerr(workLoop->addEventSource(periodicES), exit_early);
-    require_noerr(workLoop->addEventSource(keyboardEQES), exit_early);
+    __Require_noErr(workLoop->addEventSource(keyboardEQES), exit_early);
   
     _delayedNotificationThread = thread_call_allocate( OSMemberFunctionCast(thread_call_func_t, this, &IOHIDSystem::doProcessNotifications), this);
-    require(_delayedNotificationThread, exit_early);
+    __Require(_delayedNotificationThread, exit_early);
     
     publishNotify = addMatchingNotification(gIOPublishNotification,
                                             matchingDevice,
                                             iohidNotificationHandler,
                                             this,
                                             (void *)&IOHIDSystem::handlePublishNotification );
-    require(publishNotify, exit_early);
+    __Require(publishNotify, exit_early);
     
     // RY: Listen to the root domain
     rootDomain = getPMRootDomain();
@@ -549,7 +578,7 @@ bool IOHIDSystem::start(IOService * provider)
                                                       iohidNotificationHandler,
                                                       this,
                                                       (void *)&IOHIDSystem::handleTerminationNotification);
-    require(_graphicsDeviceMatching, exit_early);
+    __Require(_graphicsDeviceMatching, exit_early);
 
     {
         IOReturn ret;
@@ -576,10 +605,10 @@ bool IOHIDSystem::start(IOService * provider)
                                                                    kIOReportUnit_us,
                                                                    sizeof(configs)/sizeof(configs[0]),
                                                                    configs);
-        require(_diags.cursorTotalHistReporter, exit_early);
+        __Require(_diags.cursorTotalHistReporter, exit_early);
 
         ret = IOReportLegend::addReporterLegend(this, _diags.cursorTotalHistReporter, "Cursor", "Total");
-        require(ret == kIOReturnSuccess, exit_early);
+        __Require(ret == kIOReturnSuccess, exit_early);
 
         _diags.cursorGraphicsHistReporter = IOHistogramReporter::with(this,
                                                               kIOReportCategoryPeripheral | kIOReportCategoryPerformance,
@@ -588,10 +617,10 @@ bool IOHIDSystem::start(IOService * provider)
                                                               kIOReportUnit_us,
                                                               sizeof(configs)/sizeof(configs[0]),
                                                               configs);
-        require(_diags.cursorGraphicsHistReporter, exit_early);
+        __Require(_diags.cursorGraphicsHistReporter, exit_early);
 
         ret = IOReportLegend::addReporterLegend(this, _diags.cursorGraphicsHistReporter, "Cursor", "Graphics");
-        require(ret == kIOReturnSuccess, exit_early);
+        __Require(ret == kIOReturnSuccess, exit_early);
     }
     
     /*
@@ -601,7 +630,7 @@ bool IOHIDSystem::start(IOService * provider)
     
     _hidActivityThread = thread_call_allocate(hidActivityThread_cb, (thread_call_param_t)this);
     _hidActivityIdle = true;
-    require(_hidActivityThread, exit_early);
+    __Require(_hidActivityThread, exit_early);
 
     registerService();
     iWasStarted = true;
@@ -638,13 +667,10 @@ bool IOHIDSystem::genericNotificationHandler(void * handler,
                                              IONotifier * /* notifier */)
 {
     bool result = false;
-
     if (handler && newService) {
-        IOHIDSystem_notificationData    rawData = {(IOCommandGate::Action)handler, newService};
-        OSData                          *data = OSData::withBytes(&rawData, sizeof(rawData));
+        IOHIDSystem_notificationData *data = IOHIDSystem_notificationData::create((IOCommandGate::Action)handler, newService);
 
         if (data) {
-            newService->retain();
             IOLockLock(_delayedNotificationLock);
             _delayedNotificationArray->setObject(data);
             IOLockUnlock(_delayedNotificationLock);
@@ -655,7 +681,6 @@ bool IOHIDSystem::genericNotificationHandler(void * handler,
             result = true;
         }
     }
-
     return result;
 }
 
@@ -663,7 +688,7 @@ void IOHIDSystem::doProcessNotifications() {
     while (_delayedNotificationArray->getCount() > 0) {
         // retrieve the first item from the queue
         IOLockLock(_delayedNotificationLock);
-        OSData *notificationData = OSDynamicCast(OSData, _delayedNotificationArray->getObject(0));
+        IOHIDSystem_notificationData *notificationData = OSDynamicCast(IOHIDSystem_notificationData, _delayedNotificationArray->getObject(0));
         if (notificationData) {
             notificationData->retain();
         }
@@ -672,9 +697,8 @@ void IOHIDSystem::doProcessNotifications() {
         
         // process the notification
         if (notificationData) {
-            const IOHIDSystem_notificationData *data = (const IOHIDSystem_notificationData *)notificationData->getBytesNoCopy();
-            data->handler(this, data->newService, NULL, NULL, NULL);
-            data->newService->release();
+            IOHIDSystem_notificationData *data = notificationData;
+            data->runAction(this);
             notificationData->release();
         }
     }
@@ -720,11 +744,11 @@ bool IOHIDSystem::handleTerminationNotification(void *target, IOService *newServ
     IOHIDSystem         *self           = (IOHIDSystem *)target;
     IOGraphicsDevice    *graphicsDevice = (IOGraphicsDevice *)newService->metaCast("IOGraphicsDevice");
     
-    require(self, exit);
+    __Require(self, exit);
     
     if (graphicsDevice) {
         for (int i = 0; i < EV_MAX_SCREENS; i++) {
-            EvScreen *screen_ptr = &((EvScreen*)self->evScreen)[i];
+            EvScreen *screen_ptr = &(self->evScreen)[i];
             if (screen_ptr->instance == graphicsDevice) {
                 self->unregisterScreen(i+SCREENTOKEN);
                 break;
@@ -744,6 +768,7 @@ exit:
  */
 void IOHIDSystem::free()
 {
+    void * screenMemory = const_cast<_evScreen *>(evScreen);
     if (cmdGate) {
         evClose();
     }
@@ -762,9 +787,7 @@ void IOHIDSystem::free()
         keyboardEQES = 0;
     }
     
-    if (evScreen) IOFree( (void *)evScreen, evScreenSize );
-    evScreen = (void *)0;
-    evScreenSize = 0;
+    IOSafeDeleteNULL(screenMemory, EvScreen, EV_MAX_SCREENS);
 
     if (publishNotify) {
         publishNotify->remove();
@@ -806,8 +829,7 @@ void IOHIDSystem::free()
     
     if (_privateData) {
         _cursorHelper.finalize();
-        IOFree((void*)_privateData, sizeof(ExpansionData));
-        _privateData = NULL;
+        IOFreeType(_privateData, ExpansionData);
     }
     
     OSSafeReleaseNULL(globalMemory);
@@ -827,13 +849,13 @@ IOReturn IOHIDSystem::configureReport(IOReportChannelList *channels,
     IOReturn ret;
 
     ret = _diags.cursorTotalHistReporter->configureReport(channels, action, result, destination);
-    require(ret == kIOReturnSuccess, exit);
+    __Require(ret == kIOReturnSuccess, exit);
 
     ret = _diags.cursorGraphicsHistReporter->configureReport(channels, action, result, destination);
-    require(ret == kIOReturnSuccess, exit);
+    __Require(ret == kIOReturnSuccess, exit);
 
     ret = super::configureReport(channels, action, result, destination);
-    require(ret == kIOReturnSuccess, exit);
+    __Require(ret == kIOReturnSuccess, exit);
 
 exit:
     return ret;
@@ -847,34 +869,36 @@ IOReturn IOHIDSystem::updateReport(IOReportChannelList *channels,
     IOReturn ret;
 
     ret = _diags.cursorTotalHistReporter->updateReport(channels, action, result, destination);
-    require(ret == kIOReturnSuccess, exit);
+    __Require(ret == kIOReturnSuccess, exit);
 
     ret = _diags.cursorGraphicsHistReporter->updateReport(channels, action, result, destination);
-    require(ret == kIOReturnSuccess, exit);
+    __Require(ret == kIOReturnSuccess, exit);
 
     ret = super::updateReport(channels, action, result, destination);
-    require(ret == kIOReturnSuccess, exit);
+    __Require(ret == kIOReturnSuccess, exit);
 
 exit:
     return ret;
 }
 
 
-
-/*
- * Open the driver for business.  This call must be made before
- * any other calls to the Event driver.  We can only be opened by
- * one user at a time.
- */
-IOReturn IOHIDSystem::evOpen(void)
+IOReturn IOHIDSystem::evOpenGated(void)
 {
     IOReturn r = kIOReturnSuccess;
-
+    
+    if ( evOpenCalled == true ) {
+        cmdGate->commandSleep(&evOpenCalled, THREAD_ABORTSAFE);
+    }
+        
     if ( evOpenCalled == true )
     {
         r = kIOReturnBusy;
         goto done;
     }
+    
+    evOpenedByPID = proc_selfpid();
+    HIDLog("evOpen by %d", evOpenedByPID);
+    
     evOpenCalled = true;
 
     if (!evInitialized)
@@ -885,6 +909,20 @@ IOReturn IOHIDSystem::evOpen(void)
 
 done:
     return r;
+}
+/*
+ * Open the driver for business.  This call must be made before
+ * any other calls to the Event driver.  We can only be opened by
+ * one user at a time.
+ */
+IOReturn IOHIDSystem::evOpen(void)
+{
+    __block IOReturn ret;
+    cmdGate->runActionBlock(^IOReturn{
+        ret = evOpenGated();
+        return kIOReturnSuccess;
+    });
+    return ret;
 }
 
 IOReturn IOHIDSystem::evClose(void){
@@ -909,7 +947,7 @@ IOReturn IOHIDSystem::evCloseGated(void)
     cursorEnabled = false;
 
     // Clear screens registry and related data
-    if ( evScreen != (void *)0 )
+    if ( evScreen != NULL)
     {
         screens = 0;
     }
@@ -920,6 +958,11 @@ IOReturn IOHIDSystem::evCloseGated(void)
     evOpenCalled = false;
     eventsOpen = false;
 
+    cmdGate->commandWakeup(&evOpenCalled);
+
+    HIDLog("evClose by %d", evOpenedByPID);
+    evOpenedByPID = -1;
+    
     return kIOReturnSuccess;
 }
 
@@ -1073,7 +1116,7 @@ IOHIDSystem::registerScreenGated(IOGraphicsDevice *io_gd,
 
     // locate next available screen
     for (int i = 0; (i < EV_MAX_SCREENS) && (screen_ptr == NULL); i++) {
-        screen_ptr = &((EvScreen*)evScreen)[i];
+        screen_ptr = &(evScreen)[i];
 
         if (io_gd && (screen_ptr->instance == io_gd)) {
             // Empty slot.
@@ -1221,7 +1264,7 @@ IOReturn IOHIDSystem::unregisterScreenGated(int index)
         result = kIOReturnNoResources;
     }
     else {
-        EvScreen *screen_ptr = ((EvScreen*)evScreen)+index;
+        EvScreen *screen_ptr = evScreen+index;
 
         if (screen_ptr->displayBounds) {
             hideCursor();
@@ -1285,7 +1328,7 @@ IOHIDSystem::setDisplayBoundsGated (UInt32 index, IOGBounds *tempBounds)
         result = kIOReturnNoResources;
     }
     else {
-        EvScreen *screen_ptr = ((EvScreen*)evScreen)+index;
+        EvScreen *screen_ptr = evScreen+index;
 
         if (screen_ptr->instance) {
             HIDLogError("called on an internal device %d", (int)index);
@@ -1636,7 +1679,7 @@ void IOHIDSystem::postEvent(int           what,
         proc_rele(process);
     }
     
-    require_action (nxEvent.extension.flags & NX_EVENT_EXTENSION_AUDIT_TOKEN, exit, HIDLogError("Unable to get audit token for event"));
+    __Require_Action(nxEvent.extension.flags & NX_EVENT_EXTENSION_AUDIT_TOKEN, exit, HIDLogError("Unable to get audit token for event"));
     
     
     absolutetime_to_nanoseconds(ts, &ns);
@@ -1847,7 +1890,7 @@ bool IOHIDSystem::resetCursor()
     p = &evg->cursorLoc;
 
     /* Get mask of screens on which the cursor is present */
-    EvScreen *screen = (EvScreen *)evScreen;
+    EvScreen *screen = evScreen;
     for (int i = 0; i < EV_MAX_SCREENS; i++ ) {
         if (!screen[i].desktopBounds)
             continue;
@@ -1865,8 +1908,8 @@ bool IOHIDSystem::resetCursor()
 
     if (!cursorPinned) {
         // reset pin rect
-        if (((EvScreen*)evScreen)[pinScreen].desktopBounds) {
-            cursorPin = *(((EvScreen*)evScreen)[pinScreen].desktopBounds);
+        if ((evScreen)[pinScreen].desktopBounds) {
+            cursorPin = *((evScreen)[pinScreen].desktopBounds);
             cursorPin.maxx--;   /* Make half-open rectangle */
             cursorPin.maxy--;
             cursorPinScreen = pinScreen;
@@ -1986,14 +2029,12 @@ void IOHIDSystem::changeCursor(int frame)
 //
 int IOHIDSystem::pointToScreen(IOGPoint * p)
 {
-    int i;
-    EvScreen *screen = (EvScreen *)evScreen;
-    for (i=EV_MAX_SCREENS-1; --i != -1; ) {
-        if ((screen[i].desktopBounds != 0)
-            && (p->x >= screen[i].desktopBounds->minx)
-            && (p->x < screen[i].desktopBounds->maxx)
-            && (p->y >= screen[i].desktopBounds->miny)
-            && (p->y < screen[i].desktopBounds->maxy))
+    for (int i=EV_MAX_SCREENS-1; --i != -1; ) {
+        if ((evScreen[i].desktopBounds != 0)
+            && (p->x >= evScreen[i].desktopBounds->minx)
+            && (p->x < evScreen[i].desktopBounds->maxx)
+            && (p->y >= evScreen[i].desktopBounds->miny)
+            && (p->y < evScreen[i].desktopBounds->maxy))
         return i;
     }
     return(-1); /* Cursor outside of known screen boundary */
@@ -2145,7 +2186,7 @@ void IOHIDSystem::processKeyboardEQ(IOHIDSystem * self, AbsoluteTime * deadline)
             (*(keyboardEQElement->action))(self, keyboardEQElement);
         OSSafeReleaseNULL(keyboardEQElement->sender); // NOTE: This is the matching release
 
-        IOFree(keyboardEQElement, sizeof(KeyboardEQElement));
+        IOFreeType(keyboardEQElement, KeyboardEQElement);
 
         KEYBOARD_EQ_LOCK;
     }
@@ -2202,12 +2243,10 @@ void IOHIDSystem::keyboardEvent(unsigned   eventType,
          /* atTime */           AbsoluteTime ts,
          /* sender */       OSObject * sender)
 {
-    KeyboardEQElement * keyboardEQElement = (KeyboardEQElement *)IOMalloc(sizeof(KeyboardEQElement));
+    KeyboardEQElement * keyboardEQElement = IOMallocType(KeyboardEQElement);
 
     if ( !keyboardEQElement )
         return;
-
-    bzero(keyboardEQElement, sizeof(KeyboardEQElement));
 
     keyboardEQElement->action   = IOHIDSystem::doKeyboardEvent;
     keyboardEQElement->ts       = ts;
@@ -2355,12 +2394,10 @@ void IOHIDSystem::keyboardSpecialEvent(   unsigned   eventType,
 {
     KeyboardEQElement * keyboardEQElement = NULL;
 
-    keyboardEQElement = (KeyboardEQElement *)IOMalloc(sizeof(KeyboardEQElement));
+    keyboardEQElement = IOMallocType(KeyboardEQElement);
 
     if ( !keyboardEQElement )
         return;
-
-    bzero(keyboardEQElement, sizeof(KeyboardEQElement));
 
     keyboardEQElement->action   = IOHIDSystem::doKeyboardSpecialEvent;
     keyboardEQElement->ts       = ts;
@@ -2477,7 +2514,7 @@ void IOHIDSystem::updateEventFlags(unsigned flags)
 
 void IOHIDSystem::updateEventFlags(unsigned flags, OSObject * sender)
 {
-    KeyboardEQElement * keyboardEQElement = (KeyboardEQElement *)IOMalloc(sizeof(KeyboardEQElement));
+    KeyboardEQElement * keyboardEQElement = IOMallocType(KeyboardEQElement);
 
     if ( !keyboardEQElement )
         return;
@@ -2573,8 +2610,8 @@ void IOHIDSystem::_onScreenCursorPin()
     // check if current desktop location is in a screen with clipping bounds
     // and apply it
     
-    require_quiet(screen != -1, exit);
-    require_quiet((((1 << screen) & _onScreenPinMask) != 0), exit);
+    __Require_Quiet(screen != -1, exit);
+    __Require_Quiet((((1 << screen) & _onScreenPinMask) != 0), exit);
 
     _cursorHelper.desktopLocation().clipToRect(_onScreenBounds[screen]);
     
@@ -2607,7 +2644,6 @@ void IOHIDSystem::_setCursorPosition(bool external, bool proximityChange, OSObje
     {
         UInt32 newScreens = 0;
         SInt32 pinScreen = -1L;
-        EvScreen *screen = (EvScreen *)evScreen;
 
         bool foundFirstScreen = false;      // T => found first valid screen
         bool foundSecondScreen = false;     // T => found second valid screen
@@ -2627,9 +2663,9 @@ void IOHIDSystem::_setCursorPosition(bool external, bool proximityChange, OSObje
         else {
             /* Get mask of screens on which the cursor is present */
             for (int i = 0; i < EV_MAX_SCREENS; i++ ) {
-                if (!screen[i].desktopBounds)
+                if (!evScreen[i].desktopBounds)
                     continue;
-                if ((screen[i].desktopBounds->maxx - screen[i].desktopBounds->minx) < 128)
+                if ((evScreen[i].desktopBounds->maxx - evScreen[i].desktopBounds->minx) < 128)
                     continue;
                 if (_continuousCursor) {
                     if( !foundFirstScreen ) {
@@ -2647,16 +2683,16 @@ void IOHIDSystem::_setCursorPosition(bool external, bool proximityChange, OSObje
                     }
 
     //                if (screen[i].desktopBounds->minx < screen[leftScreen].desktopBounds->minx) {     // overlaps can torroid
-                    if (screen[i].desktopBounds->maxx <= screen[leftScreen].desktopBounds->minx) {      // non-overlaps torroid
+                    if (evScreen[i].desktopBounds->maxx <= evScreen[leftScreen].desktopBounds->minx) {      // non-overlaps torroid
                         leftScreen = i;
                     }
     //                if (screen[rightScreen].desktopBounds->maxx < screen[i].desktopBounds->maxx )     // overlaps can torroid
-                    if (screen[rightScreen].desktopBounds->maxx <= screen[i].desktopBounds->minx )  // non-overlaps torroid
+                    if (evScreen[rightScreen].desktopBounds->maxx <= evScreen[i].desktopBounds->minx )  // non-overlaps torroid
                     {
                         rightScreen = i;
                     }
                 }
-                if (_cursorHelper.desktopLocation().inRect(*screen[i].desktopBounds)) {
+                if (_cursorHelper.desktopLocation().inRect(*evScreen[i].desktopBounds)) {
                     pinScreen = i;
                     newScreens |= (1 << i);
                 }
@@ -2677,15 +2713,15 @@ void IOHIDSystem::_setCursorPosition(bool external, bool proximityChange, OSObje
             const int64_t       kHackLowerNoWrap = 40;       // Amount of space at the bottom that does not wrap
                                                             // TODO: decide if menubar is special for wrap (and how)
             for (int i = 0; i < EV_MAX_SCREENS; i++ ) {
-                if (!screen[i].desktopBounds)
+                if (!evScreen[i].desktopBounds)
                     continue;
-                if ((screen[i].desktopBounds->maxx - screen[i].desktopBounds->minx) < 128)
+                if ((evScreen[i].desktopBounds->maxx - evScreen[i].desktopBounds->minx) < 128)
                     continue;
-                if (_continuousCursor && (screen[i].desktopBounds->maxy - screen[i].desktopBounds->miny) < 128)
+                if (_continuousCursor && (evScreen[i].desktopBounds->maxy - evScreen[i].desktopBounds->miny) < 128)
                     continue;
 
                 IOFixedPoint64  pinnedLoc = aimLoc;
-                pinnedLoc.clipToRect(*screen[i].desktopBounds);
+                pinnedLoc.clipToRect(*evScreen[i].desktopBounds);
                 dx = (pinnedLoc.xValue() - aimLoc.xValue()).as64();
                 dy = (pinnedLoc.yValue() - aimLoc.yValue()).as64();
                 distance = dx * dx + dy * dy;
@@ -2695,8 +2731,8 @@ void IOHIDSystem::_setCursorPosition(bool external, bool proximityChange, OSObje
                     
                     if (_continuousCursor &&
                         leftScreen != rightScreen &&
-                        screen[i].desktopBounds->miny + kHackUpperNoWrap < pinnedLoc.yValue().as64()  &&
-                        pinnedLoc.yValue().as64() < screen[i].desktopBounds->maxy - kHackLowerNoWrap  &&
+                        evScreen[i].desktopBounds->miny + kHackUpperNoWrap < pinnedLoc.yValue().as64()  &&
+                        pinnedLoc.yValue().as64() < evScreen[i].desktopBounds->maxy - kHackLowerNoWrap  &&
                         kHackMiniumWrapDistance < bestDistance ) {
                         
                         IOFixed64   targetX;
@@ -2704,17 +2740,17 @@ void IOHIDSystem::_setCursorPosition(bool external, bool proximityChange, OSObje
                         int         targetDisplay = i;
                         bool        shouldWrap = true;      // Assume we're wrapping (makes code below shorter)
                         
-                        if (aimLoc.xValue().as64() < screen[leftScreen].desktopBounds->minx ) {
+                        if (aimLoc.xValue().as64() < evScreen[leftScreen].desktopBounds->minx ) {
                             // Wrap to right side of right screen
-                            targetX.fromIntFloor(screen[rightScreen].desktopBounds->maxx);
-                            targetY.fromIntFloor(screen[rightScreen].desktopBounds->maxy - screen[rightScreen].desktopBounds->miny);
+                            targetX.fromIntFloor(evScreen[rightScreen].desktopBounds->maxx);
+                            targetY.fromIntFloor(evScreen[rightScreen].desktopBounds->maxy - evScreen[rightScreen].desktopBounds->miny);
                             targetDisplay = rightScreen;
                             kprintf("IOHIDSystem::_setCursorPosition Wrap to right side of right screen\n");
                        }
-                        else if (screen[rightScreen].desktopBounds->maxx < aimLoc.xValue().as64()) {
+                        else if (evScreen[rightScreen].desktopBounds->maxx < aimLoc.xValue().as64()) {
                             // Wrap to left side of left screen
-                            targetX.fromIntFloor(screen[leftScreen].desktopBounds->minx);
-                            targetY.fromIntFloor(screen[leftScreen].desktopBounds->maxy - screen[leftScreen].desktopBounds->miny);
+                            targetX.fromIntFloor(evScreen[leftScreen].desktopBounds->minx);
+                            targetY.fromIntFloor(evScreen[leftScreen].desktopBounds->maxy - evScreen[leftScreen].desktopBounds->miny);
                             targetDisplay = leftScreen;
                             kprintf("IOHIDSystem::_setCursorPosition Wrap to left side of left screen\n");
                        }
@@ -2726,12 +2762,12 @@ void IOHIDSystem::_setCursorPosition(bool external, bool proximityChange, OSObje
                         if (shouldWrap)
                         {
                             IOFixed64   closestYFraction;
-                            closestYFraction.fromIntFloor(pinnedLoc.yValue().as64() - screen[i].desktopBounds->miny);
-                            closestYFraction /= (screen[i].desktopBounds->maxy - screen[i].desktopBounds->miny);                            
+                            closestYFraction.fromIntFloor(pinnedLoc.yValue().as64() - evScreen[i].desktopBounds->miny);
+                            closestYFraction /= (evScreen[i].desktopBounds->maxy - evScreen[i].desktopBounds->miny);                            
                             targetY *= closestYFraction;
                             
                             pinnedLoc.fromFixed64(targetX, targetY);
-                            pinnedLoc.clipToRect(*screen[targetDisplay].desktopBounds); // SHOULD NOT NEED - makes SURE we hit a screen
+                            pinnedLoc.clipToRect(*evScreen[targetDisplay].desktopBounds); // SHOULD NOT NEED - makes SURE we hit a screen
 
                         }
                     }
@@ -2745,11 +2781,11 @@ void IOHIDSystem::_setCursorPosition(bool external, bool proximityChange, OSObje
 
             /* regenerate mask for new position */
             for (int i = 0; i < EV_MAX_SCREENS; i++ ) {
-                if (!screen[i].desktopBounds)
+                if (!evScreen[i].desktopBounds)
                     continue;
-                if ((screen[i].desktopBounds->maxx - screen[i].desktopBounds->minx) < 128)
+                if ((evScreen[i].desktopBounds->maxx - evScreen[i].desktopBounds->minx) < 128)
                     continue;
-                if (_cursorHelper.desktopLocation().inRect(*screen[i].desktopBounds)) {
+                if (_cursorHelper.desktopLocation().inRect(*evScreen[i].desktopBounds)) {
                     pinScreen = i;
                     newScreens |= (1 << i);
                 }
@@ -2773,7 +2809,7 @@ void IOHIDSystem::_setCursorPosition(bool external, bool proximityChange, OSObje
             evg->desktopCursorFixed.x = _cursorHelper.desktopLocation().xValue().asFixed24x8();
             evg->desktopCursorFixed.y = _cursorHelper.desktopLocation().yValue().asFixed24x8();
             if (pinScreen >= 0) {
-                _cursorHelper.updateScreenLocation(screen[pinScreen].desktopBounds, screen[pinScreen].displayBounds);
+                _cursorHelper.updateScreenLocation(evScreen[pinScreen].desktopBounds, evScreen[pinScreen].displayBounds);
             }
             else {
                 _cursorHelper.updateScreenLocation(NULL, NULL);
@@ -2880,7 +2916,7 @@ IOReturn IOHIDSystem::newUserClientGated(task_t    owningTask,
                     /* withProps*/  OSDictionary *  properties,
                     /* client */    IOUserClient ** handler)
 {
-    IOUserClient * newConnect = 0;
+    IOUserClient * newConnect = NULL;
     IOReturn  err = kIOReturnNoMemory;
 
     do {
@@ -2911,12 +2947,10 @@ IOReturn IOHIDSystem::newUserClientGated(task_t    owningTask,
         if ((false == newConnect->initWithTask(owningTask, security_id, type, properties))
             || (false == newConnect->setProperty(kIOUserClientCrossEndianCompatibleKey, kOSBooleanTrue))
             || (false == newConnect->attach( this ))
-            || (false == newConnect->start( this ))
-            || ((type == kIOHIDServerConnectType)
-                && (err = evOpen()))) {
+            || (false == newConnect->start( this ))) {
             newConnect->detach( this );
             newConnect->release();
-            newConnect = 0;
+            newConnect = NULL;
             break;
         }
 
@@ -3068,11 +3102,11 @@ IOReturn IOHIDSystem::setBounds( IOGBounds * bounds, IOGPoint * screenPoint, boo
         return kIOReturnNotPermitted;
     
     if (onScreen) {
-        require(bounds, exit);
-        require(screenPoint, exit);
+        __Require(bounds, exit);
+        __Require(screenPoint, exit);
   
         screen = pointToScreen(screenPoint);
-        require(screen != -1, exit);
+        __Require(screen != -1, exit);
         
         screenMask = (1 << screen);
 
@@ -3270,7 +3304,7 @@ IOReturn IOHIDSystem::extSetMouseLocationGated(void *p1)
     SetFixedMouseLocData    *data = (SetFixedMouseLocData *)p1;
     IOFixedPoint32          loc;
 
-    require(data, exit);
+    __Require(data, exit);
 
     _diags.cursorWorkloopTime = mach_absolute_time();
     _diags.lastCursorActionsMask = 0;
@@ -3570,7 +3604,7 @@ bool IOHIDSystem::_cursorStateSerializerCallback(void * target, void * ref __unu
     OSDictionary *  cursorDict = OSDictionary::withCapacity(3);
     bool            retValue = false;
     
-    require(cursorDict, exit);
+    __Require(cursorDict, exit);
 
     for (size_t i = 0; i < Diags::kCursorActionCount; i++) {
         OSString *  string;
@@ -3599,7 +3633,7 @@ bool IOHIDSystem::_displaySerializerCallback(void * target, void * ref __unused,
     IOHIDSystem     *self = (IOHIDSystem *) target;
     bool            retValue = false;
     OSDictionary    *mainDict = OSDictionary::withCapacity(4);
-    require(mainDict, exit_early);
+    __Require(mainDict, exit_early);
 
 #define IfNotNullAddNumToDictWithKey(x,y, w,z) \
     if (x) { \
@@ -3612,11 +3646,11 @@ bool IOHIDSystem::_displaySerializerCallback(void * target, void * ref __unused,
     }
 
     for(int i = 0; i < self->screens; i++) {
-        EvScreen &esp = ((EvScreen*)(self->evScreen))[i];
+        EvScreen &esp = (self->evScreen)[i];
         OSDictionary    *thisDisplay = OSDictionary::withCapacity(4);
         char            key[256];
 
-        require(thisDisplay, next_display);
+        __Require(thisDisplay, next_display);
         snprintf(key, sizeof(key), "%d", i);
         mainDict->setObject(key, thisDisplay);
 
@@ -3678,7 +3712,7 @@ IOReturn IOHIDSystem::_recordCursorAction(uint64_t origTs, uint64_t callTs)
     IOReturn ret = kIOReturnBadArgument;
 
 
-    require(origTs && callTs > origTs, exit);
+    __Require(origTs && callTs > origTs, exit);
 
     absolutetime_to_nanoseconds(origTs, &origTs);
     absolutetime_to_nanoseconds(_diags.cursorWorkloopTime, &workloopNs);
@@ -3689,21 +3723,21 @@ IOReturn IOHIDSystem::_recordCursorAction(uint64_t origTs, uint64_t callTs)
     workloopDelta = (workloopNs - origTs) / NSEC_PER_USEC;
     totalDelta = (nowNs - origTs) / NSEC_PER_USEC;
 
-    require(_diags.cursorTotalHistReporter->tallyValue((int64_t)totalDelta) != -1, exit);
+    __Require(_diags.cursorTotalHistReporter->tallyValue((int64_t)totalDelta) != -1, exit);
 
     for (size_t i = 0; i < Diags::kCursorActionCount; i++) {
         if (_diags.lastCursorActionsMask & (1 << i)) {
             int n;
             uint64_t actionNs;
             absolutetime_to_nanoseconds(_diags.lastActionTimes[i], &actionNs);
-            require(actionNs > origTs, exit);
+            __Require(actionNs > origTs, exit);
 
             actionDeltas[i] = (actionNs - origTs) / NSEC_PER_USEC;
 
-            require(_diags.cursorGraphicsHistReporter->tallyValue((int64_t)actionDeltas[i]) != -1, exit);
+            __Require(_diags.cursorGraphicsHistReporter->tallyValue((int64_t)actionDeltas[i]) != -1, exit);
 
             n = snprintf(actionBuf+strlen(actionBuf), sizeof(actionBuf)-strlen(actionBuf), "%s(us) %llu ", Diags::cursorStrings[i], actionDeltas[i]);
-            require_action(n > 0 && n < sizeof(actionBuf)-strlen(actionBuf), exit, ret = kIOReturnOverrun);
+            __Require_Action(n > 0 && n < sizeof(actionBuf)-strlen(actionBuf), exit, ret = kIOReturnOverrun);
         }
     }
 
@@ -3928,6 +3962,7 @@ IOReturn IOHIDSystem::setParamPropertiesPreGated( OSDictionary * dict, OSIterato
     if ( dict->getObject(kIOHIDResetPointerKey) ) {
         IOFixed fixed = EV_DEFAULTPOINTERACCELLEVEL;
         makeNumberParamProperty( dict, kIOHIDPointerAccelerationKey, fixed, sizeof(fixed) << 3);
+        makeNumberParamProperty( dict, kIOHIDUseLinearScalingMouseAccelerationKey, 0, sizeof(UInt));
 
         fixed = kIOHIDButtonMode_EnableRightClick;
         makeNumberParamProperty( dict, kIOHIDPointerButtonMode, fixed, sizeof(fixed) << 3);

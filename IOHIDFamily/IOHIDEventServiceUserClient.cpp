@@ -28,6 +28,7 @@
 #include "IOHIDPrivateKeys.h"
 #include "IOHIDDebug.h"
 #include <sys/proc.h>
+#include <IOKit/IOKitKeys.h>
 #include <IOKit/hidsystem/IOHIDShared.h>
 #include "IOHIDFamilyTrace.h"
 #include <pexpert/pexpert.h>
@@ -35,44 +36,50 @@
 #define kQueueSizeMin   0
 #define kQueueSizeFake  128
 #define kQueueSizeMax   16384
+#define kEventSizeMax   131072 // 128KB
 
 #define kIOHIDSystemUserAccessServiceEntitlement "com.apple.hid.system.user-access-service"
 
 //===========================================================================
 // IOHIDEventServiceUserClient class
 
-#define super IOUserClient
+#define super IOUserClient2022
 
-OSDefineMetaClassAndStructors( IOHIDEventServiceUserClient, IOUserClient )
+OSDefineMetaClassAndStructors(IOHIDEventServiceUserClient, IOUserClient2022)
 
 //==============================================================================
 // IOHIDEventServiceUserClient::sMethods
 //==============================================================================
-const IOExternalMethodDispatch IOHIDEventServiceUserClient::sMethods[kIOHIDEventServiceUserClientNumCommands] = {
+const IOExternalMethodDispatch2022 IOHIDEventServiceUserClient::sMethods[kIOHIDEventServiceUserClientNumCommands] = {
     { //    kIOHIDEventServiceUserClientOpen
 	(IOExternalMethodAction) &IOHIDEventServiceUserClient::_open,
 	1, 0,
-    0, 0
+    0, 0,
+    false
     },
     { //    kIOHIDEventServiceUserClientClose
 	(IOExternalMethodAction) &IOHIDEventServiceUserClient::_close,
 	1, 0,
-    0, 0
+    0, 0,
+    false
     },
     { //    kIOHIDEventServiceUserClientCopyEvent
 	(IOExternalMethodAction) &IOHIDEventServiceUserClient::_copyEvent,
     2, kIOUCVariableStructureSize,
-    0, kIOUCVariableStructureSize
+    0, kIOUCVariableStructureSize,
+    false
     },
     { //    kIOHIDEventServiceUserClientSetElementValue
 	(IOExternalMethodAction) &IOHIDEventServiceUserClient::_setElementValue,
 	3, 0,
-    0, 0
+    0, 0,
+    false
     },
     { //    kIOHIDEventServiceUserClientCopyMatchingEvent
     (IOExternalMethodAction) &IOHIDEventServiceUserClient::_copyMatchingEvent,
     0, kIOUCVariableStructureSize,
-    0, kIOUCVariableStructureSize
+    0, kIOUCVariableStructureSize,
+    false
     },
 };
 
@@ -110,7 +117,7 @@ IOReturn IOHIDEventServiceUserClient::registerNotificationPort(
 
     IOReturn result;
     
-    require_action(!isInactive(), exit, result=kIOReturnOffline);
+    __Require_Action(!isInactive(), exit, result=kIOReturnOffline);
     
     result = _commandGate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &IOHIDEventServiceUserClient::registerNotificationPortGated), port, (void *)(intptr_t)type);
     
@@ -143,7 +150,7 @@ IOReturn IOHIDEventServiceUserClient::clientMemoryForType(
   
     IOReturn result;
     
-    require_action(!isInactive(), exit, result=kIOReturnOffline);
+    __Require_Action(!isInactive(), exit, result=kIOReturnOffline);
     
     result = _commandGate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &IOHIDEventServiceUserClient::clientMemoryForTypeGated), options, memory);
   
@@ -188,44 +195,29 @@ IOReturn IOHIDEventServiceUserClient::clientMemoryForTypeGated(
 //==============================================================================
 // IOHIDEventServiceUserClient::externalMethod
 //==============================================================================
-IOReturn IOHIDEventServiceUserClient::externalMethod(
-                                                       uint32_t                    selector,
-                                                       IOExternalMethodArguments * arguments,
-                                                       IOExternalMethodDispatch *  dispatch,
-                                                       OSObject *                  target,
-                                                       void *                      reference)
+IOReturn IOHIDEventServiceUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumentsOpaque * args)
 {
-  ExternalMethodGatedArguments gatedArguments = {selector, arguments, dispatch, target, reference};
-  IOReturn result;
-  
-  require_action(!isInactive(), exit, result=kIOReturnOffline);
-  
-  result = _commandGate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &IOHIDEventServiceUserClient::externalMethodGated), &gatedArguments);
-  
-exit:
+    ExternalMethodGatedArguments gatedArguments = {selector, args};
+    IOReturn result;
 
-  return result;
+    result = _commandGate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &IOHIDEventServiceUserClient::externalMethodGated), &gatedArguments);
+
+    return result;
 }
 
 //==============================================================================
 // IOHIDEventServiceUserClient::externalMethodGated
 //==============================================================================
-IOReturn IOHIDEventServiceUserClient::externalMethodGated(ExternalMethodGatedArguments *arguments)
+IOReturn IOHIDEventServiceUserClient::externalMethodGated(ExternalMethodGatedArguments * arguments)
 {
-  IOReturn result;
+    IOReturn result = kIOReturnOffline;
   
-  require_action(!isInactive(), exit, result=kIOReturnOffline);
-  
-  require_action(arguments->selector < (uint32_t) kIOHIDEventServiceUserClientNumCommands, exit, result=kIOReturnBadArgument);
-  
-  arguments->dispatch = (IOExternalMethodDispatch *) &sMethods[arguments->selector];
-  if (!arguments->target)
-    arguments->target = this;
-  
-  result = super::externalMethod(arguments->selector, arguments->arguments, arguments->dispatch, arguments->target, arguments->reference);
+    __Require(!isInactive(), exit);
+
+    result = dispatchExternalMethod(arguments->selector, arguments->arguments, sMethods, sizeof(sMethods) / sizeof(sMethods[0]), this, NULL);
   
 exit:
-  return result;
+    return result;
 }
 
 
@@ -237,7 +229,7 @@ bool IOHIDEventServiceUserClient::initWithTask(task_t owningTask, void * securit
     bool result = false;
     OSObject* entitlement = NULL;
     
-    require_action(super::initWithTask(owningTask, security_id, type), exit, HIDLogError("failed"));
+    __Require_Action(super::initWithTask(owningTask, security_id, type), exit, HIDLogError("failed"));
     
     entitlement = copyClientEntitlement(owningTask, kIOHIDSystemUserAccessServiceEntitlement);
     if (entitlement) {
@@ -278,10 +270,10 @@ bool IOHIDEventServiceUserClient::start( IOService * provider )
     uint32_t      queueSizeOverride = 0;
     uint32_t      qOptions = 0;
   
-    require (super::start(provider), exit);
+    __Require(super::start(provider), exit);
   
     _owner = OSDynamicCast(IOHIDEventService, provider);
-    require (_owner, exit);
+    __Require(_owner, exit);
 
     _owner->retain();
 
@@ -311,22 +303,27 @@ bool IOHIDEventServiceUserClient::start( IOService * provider )
 
     if ( queueSize ) {
         _queue = IOHIDEventServiceQueue::withCapacity(this, queueSize, qOptions);
-        require(_queue, exit);
+        __Require(_queue, exit);
     }
   
     workLoop = getWorkLoop();
-    require(workLoop, exit);
+    __Require(workLoop, exit);
   
   
     _commandGate = IOCommandGate::commandGate(this);
-    require(_commandGate, exit);
-    require(workLoop->addEventSource(_commandGate) == kIOReturnSuccess, exit);
+    __Require(_commandGate, exit);
+    __Require(workLoop->addEventSource(_commandGate) == kIOReturnSuccess, exit);
   
     debugStateSerializer = OSSerializer::forTarget(this, OSMemberFunctionCast(OSSerializerCallback, this, &IOHIDEventServiceUserClient::serializeDebugState));
     if (debugStateSerializer) {
         setProperty("DebugState", debugStateSerializer);
         debugStateSerializer->release();
     }
+
+    setProperty(kIOUserClientDefaultLockingKey,                           kOSBooleanTrue);
+    setProperty(kIOUserClientDefaultLockingSetPropertiesKey,              kOSBooleanTrue);
+    setProperty(kIOUserClientDefaultLockingSingleThreadExternalMethodKey, kOSBooleanFalse);
+    setProperty(kIOUserClientEntitlementsKey,                             kOSBooleanFalse);
  
     result = true;
 
@@ -428,9 +425,31 @@ IOReturn IOHIDEventServiceUserClient::_copyEvent(
     IOHIDEvent *    outEvent    = NULL;
     IOReturn        ret         = kIOReturnError;
     IOByteCount     length      = 0;
+    IOMemoryMap *   mmap        = NULL;
+    void *          outData     = NULL;
+    size_t          outSize     = 0;
     
+    __Require_Action(arguments->structureInputSize < kEventSizeMax, exit, ret = kIOReturnNoMemory);
+
     if ( arguments->structureInput && arguments->structureInputSize) {
         inEvent = IOHIDEvent::withBytes(arguments->structureInput, arguments->structureInputSize);
+    }
+
+    if ( arguments->structureOutputDescriptor ) {
+        // Memory mapping could fail if process is terminating or userland is shutting down
+        __Require_noErr((ret = arguments->structureOutputDescriptor->prepare()), exit);
+
+        mmap = arguments->structureOutputDescriptor->map();
+        __Require_Action(mmap, map_fail, ret = kIOReturnNoMemory);
+
+        outData = (void *)mmap->getVirtualAddress();
+        outSize = arguments->structureOutputDescriptor->getLength();
+    } else if ( arguments->structureOutput ) {
+        outData = arguments->structureOutput;
+        outSize = arguments->structureOutputSize;
+    } else {
+        HIDLogError("_copyEvent: No output data");
+        goto exit;
     }
 
     do { 
@@ -442,18 +461,27 @@ IOReturn IOHIDEventServiceUserClient::_copyEvent(
             
         length = outEvent->getLength();
         
-        if ( length > arguments->structureOutputSize ) {
-            HIDLogError("event length:%d expected:%d", (unsigned int)length, arguments->structureOutputSize);
+        if ( length > outSize ) {
+            HIDLogError("event length:%d expected:%ld", (unsigned int)length, outSize);
             ret = kIOReturnBadArgument;
             break;
         }
 
-        outEvent->readBytes(arguments->structureOutput, length);
-        arguments->structureOutputSize = (uint32_t)length;
-
+        outEvent->readBytes(outData, outSize);
+        if ( arguments->structureOutputDescriptor ) {
+            arguments->structureOutputDescriptorSize = (uint32_t)length;
+        } else {
+            arguments->structureOutputSize = (uint32_t)length;
+        }
     } while ( 0 );
 
-    
+map_fail:
+    if ( arguments->structureOutputDescriptor ) {
+        OSSafeReleaseNULL(mmap);
+        arguments->structureOutputDescriptor->complete();
+    }
+
+exit:
     if ( inEvent )
         inEvent->release();
     
@@ -519,19 +547,19 @@ IOReturn IOHIDEventServiceUserClient::_copyMatchingEvent(
     OSDictionary *matching = NULL;
     OSData *result = NULL;
     
-    require_action(arguments->structureVariableOutputData, exit, ret = kIOReturnBadArgument);
+    __Require_Action(arguments->structureVariableOutputData, exit, ret = kIOReturnBadArgument);
     
     if (arguments->structureInput && arguments->structureInputSize) {
         obj = OSUnserializeXML((const char *)arguments->structureInput,
                                arguments->structureInputSize);
-        require_action(obj, exit, ret = kIOReturnBadArgument);
+        __Require_Action(obj, exit, ret = kIOReturnBadArgument);
         
         matching = OSDynamicCast(OSDictionary, obj);
-        require_action(matching, exit, ret = kIOReturnBadArgument);
+        __Require_Action(matching, exit, ret = kIOReturnBadArgument);
     }
     
     ret = target->copyMatchingEvent(matching, &result);
-    require(ret == kIOReturnSuccess && result, exit);
+    __Require(ret == kIOReturnSuccess && result, exit);
     
     // result will be released for us
     *arguments->structureVariableOutputData = result;
@@ -550,14 +578,14 @@ IOReturn IOHIDEventServiceUserClient::copyMatchingEvent(OSDictionary *matching, 
     IOReturn ret = kIOReturnError;
     IOHIDEvent *event = NULL;
     
-    require_action(eventData, exit, ret = kIOReturnBadArgument);
-    require_action(_owner && _state == kUserClientStateOpen, exit, ret = kIOReturnNotOpen);
+    __Require_Action(eventData, exit, ret = kIOReturnBadArgument);
+    __Require_Action(_owner && _state == kUserClientStateOpen, exit, ret = kIOReturnNotOpen);
     
     event = _owner->copyMatchingEvent(matching);
-    require_action(event, exit, ret = kIOReturnUnsupported);
+    __Require_Action(event, exit, ret = kIOReturnUnsupported);
     
     *eventData = event->createBytes();
-    require_action(*eventData, exit, ret = kIOReturnNoMemory);
+    __Require_Action(*eventData, exit, ret = kIOReturnNoMemory);
     
     ret = kIOReturnSuccess;
     
@@ -636,7 +664,7 @@ void IOHIDEventServiceUserClient::enqueueEventGated( IOHIDEvent * event)
         if (result == false) {
             _lastDroppedEventTime = _lastEventTime;
             ++_droppedEventCount;
-            IOHID_DEBUG(kIOHIDDebugCode_HIDEventServiceEnqueueFail, event->getTimeStamp(), 0, 0, 0);
+            IOHID_DEBUG(kIOHIDDebugCode_HIDEventServiceEnqueueFail, event->getTimeStampOfType(kIOHIDEventTimestampTypeDefault), event->getOptions() & kIOHIDEventOptionContinuousTime, 0, 0);
         }
     }
 }
@@ -652,7 +680,7 @@ bool   IOHIDEventServiceUserClient::serializeDebugState(void * ref __unused, OSS
     OSDictionary  *debugDict = OSDictionary::withCapacity(6);
     OSNumber      *num;
     
-    require(debugDict, exit);
+    __Require(debugDict, exit);
     
     currentTime =  mach_continuous_time();
     

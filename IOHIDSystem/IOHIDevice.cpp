@@ -28,6 +28,7 @@
 #include <IOKit/hidsystem/IOHIDevice.h>
 #include <IOKit/hidsystem/IOHIDParameter.h>
 #include "IOHIDevicePrivateKeys.h"
+#include "IOHIDFamilyPrivate.h"
 #include "IOHIDEventService.h"
 
 #define super IOService
@@ -120,7 +121,7 @@ UInt64 IOHIDevice::getGUID()
 SInt32 IOHIDevice::GenerateKey(OSObject *object)
 {
     if ( !object )
-        return NULL;
+        return 0;
     IORegistryEntry* temp = (IORegistryEntry*)(object);
     return (SInt32)temp->getRegistryEntryID(); // Get unique key for this object;
 }
@@ -129,10 +130,10 @@ bool IOHIDevice::updateProperties( void )
 {
     bool ok;
 
-    ok = setProperty( kIOHIDKindKey, hidKind(), 32 )
-    &    setProperty( kIOHIDInterfaceIDKey, interfaceID(), 32 )
-    &    setProperty( kIOHIDDeviceEventIDKey, IOHIDevice::GenerateKey(this), 32 )
-    &    setProperty( kIOHIDSubinterfaceIDKey, deviceType(), 32 );
+    ok = setProperty( kIOHIDKindKey, hidKind(), 32 ) &&
+         setProperty( kIOHIDInterfaceIDKey, interfaceID(), 32 ) &&
+         setProperty( kIOHIDDeviceEventIDKey, IOHIDevice::GenerateKey(this), 32 ) &&
+         setProperty( kIOHIDSubinterfaceIDKey, deviceType(), 32 );
 
     return( ok );
 }
@@ -207,10 +208,7 @@ IOReturn IOHIDevice::setParamProperties( OSDictionary * dict )
                             !key->isEqualTo(kIOHIDScrollResetKey) && 
                             !key->isEqualTo(kIOHIDDeviceParametersKey) && 
                             !key->isEqualTo(kIOHIDResetLEDsKey) &&
-                            !key->isEqualTo(kIOUserClientClassKey) &&
-                            !key->isEqualTo(kIOClassKey) &&
-                            !key->isEqualTo(kIOProviderClassKey) &&
-                            !key->isEqualTo(kIOKitDebugKey)) {
+                            !IsIOHIDRestrictedIOKitProperty(key)) {
                         OSObject * value = dict->getObject(key);
 
                         deviceParameters->setObject(key, value);

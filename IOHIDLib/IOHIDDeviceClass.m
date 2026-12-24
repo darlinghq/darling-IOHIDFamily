@@ -31,13 +31,26 @@
 #import "HIDLibElement.h"
 #import <IOKit/IODataQueueClient.h>
 #import <mach/mach_port.h>
+#import <mach/message.h>
 #import <IOKit/hid/IOHIDLibPrivate.h>
 #import <IOKit/hid/IOHIDPrivateKeys.h>
-#import "IOHIDDebug.h"
 #import "IOHIDDescriptorParser.h"
 #import "IOHIDDescriptorParserPrivate.h"
 #import <IOKit/hidsystem/IOHIDLib.h>
+#ifndef DARLING // needs <pexpert/arm64/boot.h>, which the SDK lacks
+#import "IOHIDFamilyPrivate.h"
+#endif
 #import "IOHIDFamilyProbe.h"
+#import <IOKit/hid/IOHIDAnalytics.h>
+#import <IOKit/hid/IOHIDServiceKeys.h>
+#import <sys/types.h>
+#import <sys/sysctl.h>
+#ifndef DARLING
+#import <sys/proc_info.h>
+#import <libproc.h>
+#import "IOHIDGamePolicySupport.h"
+#import <CoreAnalytics/CoreAnalytics.h>
+#endif
 #if __has_include(<Rosetta/Rosetta.h>)
 #  include <Rosetta/Rosetta.h>
 #endif
@@ -50,7 +63,64 @@ IOHID_DYN_LINK_FUNCTION(Rosetta, rosetta_convert_to_rosetta_absolute_time, dyn_r
 #define min(a, b) ((a < b) ? a : b)
 #endif
 
+const uint64_t GP_SIGNAL_WAIT_TIME_S = 1;
+
+#ifndef DARLING
+static NSString *SetPropsPassthrough[] = {
+    @kIOHIDMaxReportBufferCountKey,
+    @kIOHIDReportBufferEntrySizeKey,
+    @kIOHIDDeviceForceInterfaceRematchKey,
+    @kIOHIDTimeSyncEnabledKey,
+};
+#endif
+
+
 @implementation IOHIDDeviceClass
+
+/**
+ *  Lifetime: Object, created in init, released in dealloc. Safe to read outside lock.
+ *  IOHIDDeviceTimeStampedDeviceInterface   *_device;
+ *  Lifetime: Object, created in start, released in dealloc. Safe to read outside lock.
+ *  io_service_t                            _service;
+ *  Lifetime: Object, created in initConnect, released in dealloc. Doesn't change. Safe to read outside lock, after calling initConnect.
+ *  io_connect_t                            _connect;
+ *
+ *  os_unfair_recursive_lock_t              _deviceLock;
+ *  Lifetime: Object, created in initPort, released in dealloc. Doesn't change. Safe to read outside lock, after calling initPort.
+ *  mach_port_t                             _port;  
+ *  Lifetime: Object, created in initPort, released in dealloc. Doesn't change. Safe to read outside lock, after calling initPort.
+ *  CFMachPortRef                           _machPort;
+ *  Lifetime: Object, created in initPort, released in dealloc. Doesn't change. Safe to read outside lock, after calling initPort.
+ *  CFRunLoopSourceRef                      _runLoopSource;
+ *  Lifetime: Object, need to sync with _deviceLock for reading/writing.
+ *  BOOL                                    _opened;
+ *  Lifetime: Object, need to sync with _deviceLock for reading/writing.
+ *  BOOL                                    _tccRequested;
+ *  Lifetime: Object, need to sync with _deviceLock for reading/writing.
+ *  BOOL                                    _tccGranted;
+ * 
+ *  Lifetime: Object, contains internal synchronization for reading/writing from the data queue, needs to be set under _deviceLock, can be read outside the lock.
+ *  IOHIDQueueClass                         *_queue;
+ *  Lifetime: Object, created in initElements, released in dealloc. Doesn't change. Mutating or reading/writing elements requires the _deviceLock.
+ *  NSMutableArray                          *_elements;
+ *  Lifetime: Object, created in initElements, released in dealloc. Doesn't change. Mutating or reading/writing elements requires the _deviceLock.
+ *  NSMutableArray                          *_sortedElements;
+ *  Lifetime: Object, created in initElements, released in dealloc. Doesn't change. Mutating or reading/writing elements requires the _deviceLock.
+ *  NSMutableArray                          *_reportElements;
+ *  Lifetime: Object, created in init, released in dealloc. Only read/write under _deviceLock.
+ *  NSMutableDictionary                     *_properties;
+ * 
+ *  Lifetime: None, use _deviceLock for reading the value. _callbackLock should be held when calling into the service or to update callback to ensure that the callback isn't used after it's requested to change.
+ *  IOHIDReportCallback                     _inputReportCallback;
+ *  IOHIDReportWithTimeStampCallback        _inputReportTimestampCallback;
+ *  void                                    *_inputReportContext;
+ *  
+ *  uint8_t                                 *_inputReportBuffer;
+ *  CFIndex                                 _inputReportBufferLength;
+
+ *  Lifetime: Object, created in first call of set or get report with callback, released in dealloc. Mutating or reading/writing elements requires the _callbackLock.
+ *  NSMutableSet                            *_pendingCallbacks;
+ */
 
 @synthesize port = _port;
 @synthesize runLoopSource = _runLoopSource;
@@ -132,11 +202,13 @@ IOHID_DYN_LINK_FUNCTION(Rosetta, rosetta_convert_to_rosetta_absolute_time, dyn_r
     size_t bufferSize;
     NSMutableData *data = nil;
     uint32_t maxCookie = 0;
-    
-    require_action_quiet(!_elements, exit, ret = kIOReturnSuccess);
+
+    os_unfair_recursive_lock_lock(&_deviceLock);
+    __Require_Action_Quiet(!_elements, exit, os_unfair_recursive_lock_unlock(&_deviceLock); ret = kIOReturnSuccess);
+    os_unfair_recursive_lock_unlock(&_deviceLock);
     
     ret = [self initConnect];
-    require_noerr(ret, exit);
+    __Require_noErr(ret, exit);
     
     ret = IOConnectCallScalarMethod(_connect,
                                     kIOHIDLibUserClientGetElementCount,
@@ -144,7 +216,7 @@ IOHID_DYN_LINK_FUNCTION(Rosetta, rosetta_convert_to_rosetta_absolute_time, dyn_r
                                     0,
                                     output,
                                     &outputCount);
-    require_noerr_action(ret, exit, HIDLogError("IOConnectCallScalarMethod(kIOHIDLibUserClientGetElementCount):%x", ret));
+    __Require_noErr_Action(ret, exit, HIDLogError("IOConnectCallScalarMethod(kIOHIDLibUserClientGetElementCount):%x", ret));
     
     elementCount = (uint32_t)output[0];
     reportCount = (uint32_t)output[1];
@@ -161,10 +233,11 @@ IOHID_DYN_LINK_FUNCTION(Rosetta, rosetta_convert_to_rosetta_absolute_time, dyn_r
                               0,
                               [data mutableBytes],
                               &bufferSize);
-    require_noerr_action(ret, exit, HIDLogError("IOConnectCallMethod(kIOHIDLibUserClientGetElements):%x", ret));
+    __Require_noErr_Action(ret, exit, HIDLogError("IOConnectCallMethod(kIOHIDLibUserClientGetElements):%x", ret));
     
+    os_unfair_recursive_lock_lock(&_deviceLock);
     _elements = [[NSMutableArray alloc] init];
-    
+
     for (uint32_t i = 0; i < bufferSize; i += sizeof(IOHIDElementStruct)) {
         IOHIDElementStruct *elementStruct = &[data mutableBytes][i];
         IOHIDElementRef parentRef = NULL;
@@ -216,6 +289,7 @@ IOHID_DYN_LINK_FUNCTION(Rosetta, rosetta_convert_to_rosetta_absolute_time, dyn_r
             }
         }
     }
+    os_unfair_recursive_lock_unlock(&_deviceLock);
     
     input = kHIDReportHandlerType;
     bufferSize = sizeof(IOHIDElementStruct) * reportCount;
@@ -237,6 +311,7 @@ IOHID_DYN_LINK_FUNCTION(Rosetta, rosetta_convert_to_rosetta_absolute_time, dyn_r
          * These report handler elements are by our IOHIDQueue for receiving
          * input reports.
          */
+        os_unfair_recursive_lock_lock(&_deviceLock);
         _reportElements = [[NSMutableArray alloc] init];
         
         for (uint32_t i = 0; i < bufferSize; i += sizeof(IOHIDElementStruct)) {
@@ -252,6 +327,8 @@ IOHID_DYN_LINK_FUNCTION(Rosetta, rosetta_convert_to_rosetta_absolute_time, dyn_r
                 maxCookie = element.elementCookie;
             }
         }
+    } else {
+        os_unfair_recursive_lock_lock(&_deviceLock);
     }
     
     // Keep an array of elements sorted by cookie, for faster access in
@@ -268,6 +345,7 @@ IOHID_DYN_LINK_FUNCTION(Rosetta, rosetta_convert_to_rosetta_absolute_time, dyn_r
     for (HIDLibElement *element in _reportElements) {
         [_sortedElements replaceObjectAtIndex:element.elementCookie withObject:element];
     }
+    os_unfair_recursive_lock_unlock(&_deviceLock);
     
     ret = kIOReturnSuccess;
     
@@ -281,56 +359,58 @@ static void _portCallback(CFMachPortRef port,
                           void *info)
 {
     IOHIDDeviceClass *me = (__bridge id)info;
-    mach_msg_header_t *header = (mach_msg_header_t *)msg;
 
-    // The port also receives the completions of asynchronous calls
-    // (SetReport/GetReport with a callback): they are IOKit notification
-    // messages that IODispatchCalloutFromMessage hands to the callback in the
-    // async reference. Anything else is the notification of the data queue.
-    if (header->msgh_id == kOSNotificationMessageID) {
-        IODispatchCalloutFromMessage(NULL, header, NULL);
-        return;
+    if (((mach_msg_header_t *)msg)->msgh_id == kOSNotificationMessageID) {
+        IODispatchCalloutFromMessage(0, msg, 0);
+    } else {
+        [me->_queue queueCallback:port msg:msg size:size info:info];
     }
-
-    [me->_queue queueCallback:port msg:msg size:size info:info];
 }
 
 - (void)initPort
 {
     CFMachPortContext context = { 0, (__bridge void *)self, NULL, NULL, NULL };
+
+    os_unfair_recursive_lock_lock(&_deviceLock);
     
-    require_quiet(!_port, exit);
+    __Require_Quiet(!_port, exit);
     
     _port = IODataQueueAllocateNotificationPort();
-    require(_port, exit);
+    __Require(_port, exit);
     
     _machPort = CFMachPortCreateWithPort(kCFAllocatorDefault,
                                          _port,
                                          (CFMachPortCallBack)_portCallback,
                                          &context, NULL);
-    require(_machPort, exit);
+    __Require(_machPort, exit);
     
     _runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault,
                                                    _machPort,
                                                    0);
-    require(_runLoopSource, exit);
-    
+    __Require(_runLoopSource, exit);
 exit:
+    os_unfair_recursive_lock_unlock(&_deviceLock);
     return;
 }
 
-- (void)initQueue
+- (mach_port_t)getPort
 {
-    require_quiet(!_queue, exit);
-    
+    [self initPort];
+    return _port;
+}
+
+- (void)initQueue
+{   
+    os_unfair_recursive_lock_lock(&_deviceLock);
+    __Require_Quiet(!_queue, exit);
+
     [self initPort];
     
-    require_noerr([self initElements], exit);
-    
+    __Require_noErr([self initElements], exit);
     _queue = [[IOHIDQueueClass alloc] initWithDevice:self
                                                 port:_port
                                               source:_runLoopSource];
-    require_action(_queue, exit, HIDLogError("Failed to create queue"));
+    __Require_Action(_queue, exit, HIDLogError("Failed to create queue"));
     
     [_queue setValueAvailableCallback:_valueAvailableCallback
                               context:(__bridge void *)self];
@@ -340,21 +420,102 @@ exit:
     }
     
 exit:
+    os_unfair_recursive_lock_unlock(&_deviceLock);
     return;
+}
+
+- (void)logProtectedServiceEvent
+{
+#ifndef DARLING
+    if (_protectedEvent) {
+        return;
+    }
+
+    uint64_t regID = 0;
+    IORegistryEntryGetRegistryEntryID(_service, &regID);
+
+    __block NSMutableDictionary * hidAnalyticsEvent = [NSMutableDictionary new];
+    if (!hidAnalyticsEvent) {
+        os_log_error(_IOHIDLog(), "Failed to create HID analytics dictionary for protected service");
+        return;
+    }
+
+    NSBundle * appBundle = [NSBundle mainBundle];
+    NSString * appName = @"";
+    
+    if (appBundle && appBundle.bundleIdentifier) {
+        appName = appBundle.bundleIdentifier;
+    } else {
+        NSString * processName = [[NSProcessInfo processInfo] processName];
+        if (processName) {
+            appName = processName;
+        }
+    }
+
+    hidAnalyticsEvent[@"AppName"] = appName;
+
+
+    CFTypeRef devicePairs = IORegistryEntryCreateCFProperty(
+                                    _service,
+                                    CFSTR(kIOHIDDeviceUsagePairsKey),
+                                    kCFAllocatorDefault,
+                                    0);
+    NSString * devicePairString = [NSString stringWithFormat:@"%@", devicePairs];
+    hidAnalyticsEvent[@"DeviceUsagePairs"] = devicePairString;
+    if (devicePairs) {
+        CFRelease(devicePairs);
+    }
+
+    hidAnalyticsEvent[@"AppTCCAuthorized"] = _tccGranted ? @YES : @NO;
+
+    time_t launchTime = 0;
+    struct proc_bsdinfo pbsd;
+    int retval = proc_pidinfo(getpid(), PROC_PIDTBSDINFO, 0, &pbsd, sizeof(struct proc_bsdinfo));
+    if (retval != -1) {
+        launchTime = time(NULL) - pbsd.pbi_start_tvsec;
+    } else {
+        os_log_error(_IOHIDLog(), "Unable to get proc_pidinfo PROC_PIDTBSDINFO");
+    }
+
+    hidAnalyticsEvent[@"TimeSinceLaunch"] = @(launchTime);
+
+    IOReturn gpStatus = kIOReturnSuccess;
+    gpStatus = IOHIDAnalyticsGetConsoleModeStatus(^(bool consoleMode){
+        hidAnalyticsEvent[@"ConsoleModeEnabled"] = @(consoleMode);
+        AnalyticsSendEventLazy(@"com.apple.iohid.protectedDeviceAccess", ^{
+            return hidAnalyticsEvent;
+        });
+    });
+
+    if (gpStatus != kIOReturnSuccess) {
+        HIDLogError("(%#llx)GamePolicy error(%#x)", regID, gpStatus);
+        hidAnalyticsEvent[@"ConsoleModeEnabled"] = @(kIOReturnError);
+        AnalyticsSendEventLazy(@"com.apple.iohid.protectedDeviceAccess", ^{
+            return hidAnalyticsEvent;
+        });
+    }
+
+    _protectedEvent = hidAnalyticsEvent;
+    
+#endif
 }
 
 - (IOReturn)initConnect
 {
     IOReturn ret = kIOReturnError;
-    
+    io_connect_t connection;
+
+    os_unfair_recursive_lock_lock(&_deviceLock);
     if (_connect) {
+        os_unfair_recursive_lock_unlock(&_deviceLock);
         return kIOReturnSuccess;
     }
+    os_unfair_recursive_lock_unlock(&_deviceLock);
     
     uint64_t regID;
     
     IORegistryEntryGetRegistryEntryID(_service, &regID);
-    
+    os_unfair_recursive_lock_lock(&_deviceLock);
     if (!_tccRequested) {
         NSNumber *tcc = CFBridgingRelease(IORegistryEntryCreateCFProperty(
                                     _service,
@@ -364,26 +525,35 @@ exit:
         
         if (tcc && [tcc isEqual:@YES]) {
             _tccGranted = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent);
+            [self logProtectedServiceEvent];
         } else {
             _tccGranted = true;
         }
         
         _tccRequested = true;
+
     }
     
     if (!_tccGranted) {
         HIDLogError("0x%llx: TCC deny IOHIDDeviceOpen", regID);
     }
-    require_action(_tccGranted, exit, ret = kIOReturnNotPermitted);
+    __Require_Action(_tccGranted, exit, {
+        ret = kIOReturnNotPermitted;
+        os_unfair_recursive_lock_unlock(&_deviceLock);
+    });
+    os_unfair_recursive_lock_unlock(&_deviceLock);
     
     ret = IOServiceOpen(_service,
                         mach_task_self(),
                         kIOHIDLibUserClientConnectManager,
-                        &_connect);
-    require_action(ret == kIOReturnSuccess && _connect, exit,
+                        &connection);
+    __Require_Action(ret == kIOReturnSuccess && connection, exit,
                    HIDLogError("IOServiceOpen failed: 0x%x", ret));
-    
+
     ret = kIOReturnSuccess;
+    os_unfair_recursive_lock_lock(&_deviceLock);
+    _connect = connection;
+    os_unfair_recursive_lock_unlock(&_deviceLock);
     
 exit:
     return ret;
@@ -393,8 +563,10 @@ exit:
           service:(io_service_t)service
 {
     IOReturn ret  = IOObjectRetain(service);
-    require_noerr_action(ret, exit, HIDLogError("IOHIDDeviceClass failed to retain service object with err %x", ret));
+    __Require_noErr_Action(ret, exit, HIDLogError("IOHIDDeviceClass failed to retain service object with err %x", ret));
+    os_unfair_recursive_lock_lock(&_deviceLock);
     _service = service;
+    os_unfair_recursive_lock_unlock(&_deviceLock);
 exit:
     return ret;
 }
@@ -418,21 +590,22 @@ static IOReturn _open(void *iunknown, IOOptionBits options)
     uint64_t input = options;
     
     ret = [self initConnect];
-    require_noerr(ret, exit);
+    __Require_noErr(ret, exit);
     
-    ret = IOConnectCallScalarMethod(_connect,
-                                    kIOHIDLibUserClientOpen,
-                                    &input,
-                                    1,
-                                    0,
-                                    NULL);
-    require_noerr_action(ret, exit, HIDLogError("IOConnectCallMethod(kIOHIDLibUserClientOpen):%x", ret));
+    ret = IOConnectCallScalarMethod(_connect, kIOHIDLibUserClientOpen, &input, 1, 0, NULL);
+    if (ret == kIOReturnExclusiveAccess) {
+        HIDLogInfo("Device is seized, reports will be dropped until the seizing client closes");
+    } else {
+        __Require_noErr_Action(ret, exit, HIDLogError("IOConnectCallMethod(kIOHIDLibUserClientOpen):%x", ret));
+    }
     
-    _opened = (ret == kIOReturnSuccess);
+    os_unfair_recursive_lock_lock(&_deviceLock);
+    _opened = (ret == kIOReturnSuccess || ret == kIOReturnExclusiveAccess);
         
     if (_inputReportCallback || _inputReportTimestampCallback) {
         [_queue start];
     }
+    os_unfair_recursive_lock_unlock(&_deviceLock);
     
 exit:
     return ret;
@@ -450,14 +623,18 @@ static IOReturn _close(void * iunknown, IOOptionBits options)
 {
     IOReturn ret;
     
-    require_action(_opened, exit, ret = kIOReturnNotOpen);
+    os_unfair_recursive_lock_lock(&_deviceLock);
+    __Require_Action(_opened, exit, ret = kIOReturnNotOpen);
+    os_unfair_recursive_lock_unlock(&_deviceLock);
     
     ret = [self initConnect];
-    require_noerr(ret, exit);
+    __Require_noErr_Action(ret, exit, os_unfair_recursive_lock_lock(&_deviceLock));
     
+    os_unfair_recursive_lock_lock(&_deviceLock);
     if (_inputReportCallback || _inputReportTimestampCallback) {
         [_queue stop];
     }
+    os_unfair_recursive_lock_unlock(&_deviceLock);
 
     ret = IOConnectCallScalarMethod(_connect,
                                     kIOHIDLibUserClientClose,
@@ -466,9 +643,11 @@ static IOReturn _close(void * iunknown, IOOptionBits options)
                                     0,
                                     NULL);
     
+    os_unfair_recursive_lock_lock(&_deviceLock);
     _opened = false;
     
 exit:
+    os_unfair_recursive_lock_unlock(&_deviceLock);
     return ret;
 }
 
@@ -488,7 +667,9 @@ static IOReturn _getProperty(void *iunknown,
         return kIOReturnBadArgument;
     }
 
+    os_unfair_recursive_lock_lock(&_deviceLock);
     CFTypeRef prop = (__bridge CFTypeRef)_properties[key];
+    os_unfair_recursive_lock_unlock(&_deviceLock);
     if (!prop) {
         if ([key isEqualToString:@(kIOHIDUniqueIDKey)]) {
             uint64_t regID;
@@ -496,6 +677,17 @@ static IOReturn _getProperty(void *iunknown,
             prop = CFNumberCreate(kCFAllocatorDefault,
                                   kCFNumberLongLongType,
                                   &regID);
+        } else if ([key isEqualToString:@(kIOHIDBuiltInKey)]) {
+            prop = IORegistryEntryCreateCFProperty(_service,
+                                                   (__bridge CFStringRef)key,
+                                                   kCFAllocatorDefault,
+                                                   0);
+#ifndef DARLING
+        } else if ([key isEqualToString:@(kIOHIDServiceRegistryNameKey)]) {
+            io_name_t className;
+            IOObjectGetClass(_service, className);
+            prop = CFStringCreateWithCString(kCFAllocatorDefault, className, kCFStringEncodingUTF8);
+#endif
         } else {
             prop = IORegistryEntrySearchCFProperty(_service,
                                                    kIOServicePlane,
@@ -508,7 +700,9 @@ static IOReturn _getProperty(void *iunknown,
         if (prop) {
             // Force a copy of the string to avoid the key reference from getting courrpted
             NSString * dictKey = [key mutableCopy];
+            os_unfair_recursive_lock_lock(&_deviceLock);
             _properties[dictKey] = (__bridge id)prop;
+            os_unfair_recursive_lock_unlock(&_deviceLock);
             CFRelease(prop);
         }
     }
@@ -533,22 +727,37 @@ static IOReturn _setProperty(void *iunknown,
 {
     // Force a copy of the key and property to avoid the client from courrpting the storage.
     // CFPropertyList is used to do a deep copy. Only types that are supported by Property Lists are valid then.
+    kern_return_t ret = kIOReturnSuccess;
     NSString* keyCopy = [key mutableCopy];
     id propertyCopy = property ? (__bridge_transfer id)CFPropertyListCreateDeepCopy(kCFAllocatorDefault, (__bridge CFTypeRef)property, kCFPropertyListMutableContainersAndLeaves) : nil;
+
     if ([key isEqualToString:@(kIOHIDDeviceSuspendKey)]) {
-        require(_queue, exit);
+        __Require(_queue, exit);
         
         if ([property boolValue]) {
             [_queue stop];
         } else {
             [_queue start];
         }
+#ifndef DARLING
+    } else {
+        size_t count = sizeof(SetPropsPassthrough)/sizeof(SetPropsPassthrough[0]);
+        for (size_t i = 0; i < count; i++) {
+            NSString *cmpStr = SetPropsPassthrough[i];
+            if ([key isEqualToString:cmpStr]) {
+                ret = IOConnectSetCFProperty(_connect, (__bridge CFStringRef)key, (__bridge CFTypeRef)property);
+                break;
+            }
+        }
+#endif
     }
     
 exit:
+    os_unfair_recursive_lock_lock(&_deviceLock);
     _properties[keyCopy] = propertyCopy;
+    os_unfair_recursive_lock_unlock(&_deviceLock);
 
-    return kIOReturnSuccess;
+    return ret;
 }
 
 static IOReturn _getAsyncEventSource(void *iunknown, CFTypeRef *pSource)
@@ -567,7 +776,9 @@ static IOReturn _getAsyncEventSource(void *iunknown, CFTypeRef *pSource)
     
     [self initPort];
     
+    os_unfair_recursive_lock_lock(&_deviceLock);
     *pSource = _runLoopSource;
+    os_unfair_recursive_lock_unlock(&_deviceLock);
     
     return kIOReturnSuccess;
 }
@@ -668,7 +879,9 @@ static IOReturn _copyMatchingElements(void *iunknown,
         return ret;
     }
     
+    os_unfair_recursive_lock_lock(&_deviceLock);
     NSMutableArray *elements = [[NSMutableArray alloc] initWithArray:_elements];
+    os_unfair_recursive_lock_unlock(&_deviceLock);
     NSMutableArray *result = nil;
     
     [matching enumerateKeysAndObjectsUsingBlock:^(NSString *key,
@@ -726,7 +939,7 @@ static IOReturn _copyMatchingElements(void *iunknown,
         }
     }];
     
-    require(elements.count, exit);
+    __Require(elements.count, exit);
     
     if (options & kHIDCopyMatchingElementsDictionary) {
         // Handle IOHIDObsoleteDeviceClass's copyMatchingElements
@@ -778,42 +991,45 @@ static IOReturn _setValue(void *iunknown,
     uint32_t inputSize = 0;
     uint64_t input = 0;
     NSUInteger elementIndex;
+    CFIndex valueLength = 0;
     
-    require_action(_opened, exit, ret = kIOReturnNotOpen);
+    os_unfair_recursive_lock_lock(&_deviceLock);
+    __Require_Action(_opened, exit, ret = kIOReturnNotOpen);
     
     ret = [self initElements];
-    require_noerr(ret, exit);
+    __Require_noErr(ret, exit);
 
     tmp = [[HIDLibElement alloc] initWithElementRef:elementRef];
-    require_action(tmp, exit, ret = kIOReturnError);
+    __Require_Action(tmp, exit, ret = kIOReturnError);
     
     elementIndex = [_elements indexOfObject:tmp];
-    require_action(elementIndex != NSNotFound, exit, ret = kIOReturnBadArgument);
+    __Require_Action(elementIndex != NSNotFound, exit, ret = kIOReturnBadArgument);
     
     element = [_elements objectAtIndex:elementIndex];
-    require_action(element.type == kIOHIDElementTypeOutput ||
+    __Require_Action(element.type == kIOHIDElementTypeOutput ||
                    element.type == kIOHIDElementTypeFeature,
                    exit,
                    ret = kIOReturnBadArgument);
 
-    require_action(value, exit, ret = kIOReturnBadArgument);
+    __Require_Action(value, exit, ret = kIOReturnBadArgument);
 
     // Allows checking element is valid without informing kernel. Used by HIDTransactionClass.
-    require_action(!(options & kHIDSetElementValuePendEvent),
+    __Require_Action(!(options & kHIDSetElementValuePendEvent),
                    exit,
                    ret = kIOReturnSuccess);
 
     // Send the value to the kernel.
-    inputSize = (uint32_t)(sizeof(IOHIDElementValueHeader) + IOHIDValueGetLength(value));
+    valueLength = IOHIDValueGetLength(value);
+    __Require_Action(valueLength>=0, exit, ret = kIOReturnError);
+
+    inputSize = (uint32_t)(sizeof(IOHIDElementValueHeader) + valueLength);
     inputStruct = malloc(inputSize);
     _IOHIDValueCopyToElementValueHeader(value, inputStruct);
-
-    input = 1;
     
     ret = IOConnectCallMethod(_connect,
                               kIOHIDLibUserClientPostElementValues,
-                              NULL,
-                              0,
+                              &input,
+                              1,
                               inputStruct,
                               inputSize,
                               0,
@@ -829,6 +1045,7 @@ static IOReturn _setValue(void *iunknown,
         [element setValueRef:value];
     }
 exit:
+    os_unfair_recursive_lock_unlock(&_deviceLock);
     return ret;
 }
 
@@ -867,28 +1084,29 @@ static IOReturn _getValue(void *iunknown,
     size_t inputSize = 0;
     size_t outputSize = 0;
     size_t elementSize = 0;
-    uint64_t updateOptions = 0;
+    uint64_t updateOptions[3] = {0};
     NSUInteger elementIndex;
     
     if (!pValue) {
         return kIOReturnBadArgument;
     }
     
-    require_action(_opened, exit, ret = kIOReturnNotOpen);
+    os_unfair_recursive_lock_lock(&_deviceLock);
+    __Require_Action(_opened, exit, ret = kIOReturnNotOpen);
     
     ret = [self initElements];
-    require_noerr(ret, exit);
+    __Require_noErr(ret, exit);
 
     tmp = [[HIDLibElement alloc] initWithElementRef:elementRef];
-    require_action(tmp, exit, ret = kIOReturnError);
+    __Require_Action(tmp, exit, ret = kIOReturnError);
     
     elementIndex = [_elements indexOfObject:tmp];
-    require_action(elementIndex != NSNotFound,
+    __Require_Action(elementIndex != NSNotFound,
                    exit,
                    ret = kIOReturnBadArgument);
     
     element = [_elements objectAtIndex:elementIndex];
-    require_action(element.type != kIOHIDElementTypeCollection,
+    __Require_Action(element.type != kIOHIDElementTypeCollection,
                    exit,
                    ret = kIOReturnBadArgument);
 
@@ -897,19 +1115,19 @@ static IOReturn _getValue(void *iunknown,
     }
 
     // Allows checking element is valid without informing kernel. Used by HIDTransactionClass.
-    require_action(!(options & kHIDGetElementValuePendEvent),
+    __Require_Action(!(options & kHIDGetElementValuePendEvent),
                    exit,
                    ret = kIOReturnSuccess);
 
     // Do not poll to the device if options prevent poll, or we are not getting a feature report
     if (options & kHIDGetElementValuePreventPoll ||
         element.type != kIOHIDElementTypeFeature) {
-        updateOptions |= kIOHIDElementPreventPoll;
+        updateOptions[2] |= kIOHIDElementPreventPoll;
     }
 
     // Call to device if Forcing Poll
-    if (options & kHIDGetElementValueForcePoll && updateOptions & kIOHIDElementPreventPoll) {
-        updateOptions ^= kIOHIDElementPreventPoll;
+    if (options & kHIDGetElementValueForcePoll && updateOptions[2] & kIOHIDElementPreventPoll) {
+        updateOptions[2] ^= kIOHIDElementPreventPoll;
     }
 
     input =  (uint32_t)element.elementCookie;
@@ -920,15 +1138,15 @@ static IOReturn _getValue(void *iunknown,
 
     ret = IOConnectCallMethod(_connect,
                               kIOHIDLibUserClientUpdateElementValues,
-                              &updateOptions,
-                              1,
+                              updateOptions,
+                              3,
                               &input,
                               sizeof(input),
                               0,
                               NULL,
                               elementValue,
                               &outputSize);
-    require_noerr(ret, exit);
+    __Require_noErr(ret, exit);
     
     // Update our value after kernel call
     timestamp = *((uint64_t *)&(elementValue->timestamp));
@@ -956,6 +1174,7 @@ static IOReturn _getValue(void *iunknown,
     *pValue = element.valueRef;
     
 exit:
+    os_unfair_recursive_lock_unlock(&_deviceLock);
     if (elementValue) {
         free(elementValue);
     }
@@ -975,53 +1194,74 @@ static void _valueAvailableCallback(void *context,
     IOHIDValueRef value;
     CFIndex size = 0;
     
+    os_unfair_recursive_lock_lock(&_deviceLock);
+    CFIndex inputReportLength = _inputReportBufferLength;
+    uint8_t * inputReportBuffer = _inputReportBuffer;
+    os_unfair_recursive_lock_unlock(&_deviceLock);
+
     while ((result = [_queue copyNextValue:&value]) == kIOReturnSuccess) {
         IOHIDElementRef element;
         uint32_t reportID;
         uint64_t timestamp;
         
         if (IOHIDValueGetBytePtr(value) && IOHIDValueGetLength(value)) {
-            size = min(_inputReportBufferLength, IOHIDValueGetLength(value));
-            bcopy(IOHIDValueGetBytePtr(value), _inputReportBuffer, size);
+            size = min(inputReportLength, IOHIDValueGetLength(value));
+            if (size < 0) {
+                CFRelease(value);
+                continue;
+            }
+            
+            bcopy(IOHIDValueGetBytePtr(value), inputReportBuffer, size);
         }
         
         element = IOHIDValueGetElement(value);
         reportID = IOHIDElementGetReportID(element);
         timestamp = IOHIDValueGetTimeStamp(value);
-        
         if (IOHIDFAMILY_HID_TRACE_ENABLED()) {
             
             uint64_t regID;
             IORegistryEntryGetRegistryEntryID(_service, &regID);
             
-            IOHIDFAMILY_HID_TRACE(kHIDTraceHandleReport, (uintptr_t)regID, (uintptr_t)reportID, (uintptr_t)size, (uintptr_t)timestamp, (uintptr_t)_inputReportBuffer);
+            IOHIDFAMILY_HID_TRACE(kHIDTraceHandleReport, (uintptr_t)regID, (uintptr_t)reportID, (uintptr_t)size, (uintptr_t)timestamp, (uintptr_t)inputReportBuffer);
             
         }
+
+        os_unfair_recursive_lock_lock(&_deviceLock);
+        IOHIDReportCallback inputReportCallback = _inputReportCallback;
+        IOHIDReportWithTimeStampCallback inputReportTimestampCallback = _inputReportTimestampCallback;
+        void * inputReportContext = _inputReportContext;
+        os_unfair_recursive_lock_unlock(&_deviceLock);
         
-        if (_inputReportCallback) {
-            (_inputReportCallback)(_inputReportContext,
+        if (inputReportCallback) {
+            os_unfair_recursive_lock_lock(&_callbackLock);
+            (inputReportCallback)(inputReportContext,
                                    result,
                                    &_device,
                                    kIOHIDReportTypeInput,
                                    reportID,
-                                   _inputReportBuffer,
+                                   inputReportBuffer,
                                    size);
+            os_unfair_recursive_lock_unlock(&_callbackLock);
         }
 
-        if (_inputReportTimestampCallback) {
-            (_inputReportTimestampCallback)(_inputReportContext,
+        if (inputReportTimestampCallback) {
+            os_unfair_recursive_lock_lock(&_callbackLock);
+            (inputReportTimestampCallback)(inputReportContext,
                                             result,
                                             &_device,
                                             kIOHIDReportTypeInput,
                                             reportID,
-                                            _inputReportBuffer,
+                                            inputReportBuffer,
                                             size,
                                             timestamp);
+            os_unfair_recursive_lock_unlock(&_callbackLock);
         }
 
         CFRelease(value);
     }
-    
+
+    // If there are any blocked reports signal that they can be dequeued
+    [_queue signalQueueEmpty];    
 }
 
 static IOReturn _setInputReportCallback(void *iunknown,
@@ -1047,45 +1287,66 @@ static IOReturn _setInputReportCallback(void *iunknown,
                            context:(void *)context
                            options:(IOOptionBits __unused)options
 {
+    os_unfair_recursive_lock_lock(&_deviceLock);
+    os_unfair_recursive_lock_lock(&_callbackLock);
     _inputReportBuffer = report;
     _inputReportBufferLength = reportLength;
     _inputReportContext = context;
     _inputReportCallback = callback;
+    os_unfair_recursive_lock_unlock(&_callbackLock);
+    os_unfair_recursive_lock_unlock(&_deviceLock);
     
     [self initQueue];
     
+    os_unfair_recursive_lock_lock(&_deviceLock);
     if (_opened) {
         [_queue start];
     }
+    os_unfair_recursive_lock_unlock(&_deviceLock);
     
     return kIOReturnSuccess;
 }
 
+/*
+ * Lifetime: malloc'd in setReport/getReport when callback != NULL, lives until callback completion or dealloc.
+ * Memory freed on normal completion in _asyncCallback() or on dealloc for aborted/pending callbacks.
+ */
 typedef struct {
-    IOHIDReportType type;
-    uint8_t *buffer;
-    uint32_t reportID;
+    IOHIDReportType     type;
+    uint8_t           * buffer;
+    uint32_t            reportID;
     IOHIDReportCallback callback;
-    void *context;
-    void *sender;
+    void              * context;
+    void              * sender;
+    void              * device;
 } AsyncReportContext;
 
-static void _asyncCallback(void *context, IOReturn result, uint32_t bufferSize)
+static void _asyncCallback(void * context, IOReturn result, uint32_t bufferSize, uintptr_t addr)
 {
-    AsyncReportContext *asyncContext = (AsyncReportContext *)context;
-    
+    AsyncReportContext * asyncContext = (AsyncReportContext *)context;
+
     if (!asyncContext || !asyncContext->callback) {
         return;
     }
-    
+
+    if (addr && asyncContext->sender) {
+        bcopy((void *)addr, asyncContext->buffer, bufferSize);
+        [(__bridge IOHIDDeviceClass *)asyncContext->sender releaseReport:addr];
+    }
+
+    IOHIDDeviceClass *deviceClass = (__bridge IOHIDDeviceClass *)asyncContext->sender;
+    os_unfair_recursive_lock_lock(&deviceClass->_callbackLock);
+    [deviceClass->_pendingCallbacks removeObject:[NSValue valueWithPointer:asyncContext]];
+    os_unfair_recursive_lock_unlock(&deviceClass->_callbackLock);
+
     ((IOHIDReportCallback)asyncContext->callback)(asyncContext->context,
                                                   result,
-                                                  asyncContext->sender,
+                                                  asyncContext->device,
                                                   asyncContext->type,
                                                   asyncContext->reportID,
                                                   asyncContext->buffer,
                                                   bufferSize);
-    
+
     free(asyncContext);
 }
 
@@ -1127,7 +1388,12 @@ static IOReturn _setReport(void *iunknown,
     input[0] = reportType;
     input[1] = reportID;
     
-    require_action(_opened, exit, ret = kIOReturnNotOpen);
+    os_unfair_recursive_lock_lock(&_deviceLock);
+    __Require_Action(_opened, exit, {
+        ret = kIOReturnNotOpen;
+        os_unfair_recursive_lock_unlock(&_deviceLock);
+    });
+    os_unfair_recursive_lock_unlock(&_deviceLock);
 
     if (callback) {
         io_async_ref64_t asyncRef;
@@ -1136,19 +1402,27 @@ static IOReturn _setReport(void *iunknown,
         input[2] = timeout;
         
         asyncContext = (AsyncReportContext *)malloc(sizeof(AsyncReportContext));
-        require(asyncContext, exit);
+        __Require(asyncContext, exit);
         
         asyncContext->type = reportType;
         asyncContext->buffer = (uint8_t *)report;
         asyncContext->reportID = reportID;
         asyncContext->callback = callback;
         asyncContext->context = context;
-        asyncContext->sender = &_device;
+        asyncContext->sender = (__bridge void *) self;
+        asyncContext->device = &_device;
         
         asyncRef[kIOAsyncCalloutFuncIndex] = (uint64_t)_asyncCallback;
         asyncRef[kIOAsyncCalloutRefconIndex] = (uint64_t)asyncContext;
         
         [self initPort];
+
+        os_unfair_recursive_lock_lock(&_callbackLock);
+        if (!_pendingCallbacks) {
+            _pendingCallbacks = [[NSMutableSet alloc] init];
+        }
+        [_pendingCallbacks addObject:[NSValue valueWithPointer:asyncContext]];
+        os_unfair_recursive_lock_unlock(&_callbackLock);
         
         ret = IOConnectCallAsyncMethod(_connect,
                                        kIOHIDLibUserClientSetReport,
@@ -1164,6 +1438,9 @@ static IOReturn _setReport(void *iunknown,
                                        0,
                                        0);
         if (ret != kIOReturnSuccess) {
+            os_unfair_recursive_lock_lock(&_callbackLock);
+            [_pendingCallbacks removeObject:[NSValue valueWithPointer:asyncContext]];
+            os_unfair_recursive_lock_unlock(&_callbackLock);
             free(asyncContext);
         }
     }
@@ -1224,7 +1501,12 @@ static IOReturn _getReport(void *iunknown,
         return kIOReturnBadArgument;
     }
     
-    require_action(_opened, exit, ret = kIOReturnNotOpen);
+    os_unfair_recursive_lock_lock(&_deviceLock);
+    __Require_Action(_opened, exit, {
+        ret = kIOReturnNotOpen;
+        os_unfair_recursive_lock_unlock(&_deviceLock);
+    });
+    os_unfair_recursive_lock_unlock(&_deviceLock);
     
     input[0] = reportType;
     input[1] = reportID;
@@ -1236,19 +1518,27 @@ static IOReturn _getReport(void *iunknown,
         input[2] = timeout;
         
         asyncContext = (AsyncReportContext *)malloc(sizeof(AsyncReportContext));
-        require(asyncContext, exit);
+        __Require(asyncContext, exit);
         
         asyncContext->type = reportType;
         asyncContext->buffer = (uint8_t *)report;
         asyncContext->reportID = reportID;
         asyncContext->callback = callback;
         asyncContext->context = context;
-        asyncContext->sender = &_device;
+        asyncContext->sender = (__bridge void *)self;
+        asyncContext->device = &_device;
         
         asyncRef[kIOAsyncCalloutFuncIndex] = (uint64_t)_asyncCallback;
         asyncRef[kIOAsyncCalloutRefconIndex] = (uint64_t)asyncContext;
         
         [self initPort];
+
+        os_unfair_recursive_lock_lock(&_callbackLock);
+        if (!_pendingCallbacks) {
+            _pendingCallbacks = [[NSMutableSet alloc] init];
+        }
+        [_pendingCallbacks addObject:[NSValue valueWithPointer:asyncContext]];
+        os_unfair_recursive_lock_unlock(&_callbackLock);
         
         ret = IOConnectCallAsyncMethod(_connect,
                                        kIOHIDLibUserClientGetReport,
@@ -1264,6 +1554,9 @@ static IOReturn _getReport(void *iunknown,
                                        report,
                                        &reportLength);
         if (ret != kIOReturnSuccess) {
+            os_unfair_recursive_lock_lock(&_callbackLock);
+            [_pendingCallbacks removeObject:[NSValue valueWithPointer:asyncContext]];
+            os_unfair_recursive_lock_unlock(&_callbackLock);
             free(asyncContext);
         }
     }
@@ -1309,21 +1602,24 @@ static IOReturn _setInputReportWithTimeStampCallback(void *iunknown,
                             context:(void *)context
                             options:(IOOptionBits __unused)options
 {
+    os_unfair_recursive_lock_lock(&_deviceLock);
     _inputReportBuffer = report;
     _inputReportBufferLength = reportLength;
     _inputReportContext = context;
     _inputReportTimestampCallback = callback;
-    
+    os_unfair_recursive_lock_unlock(&_deviceLock);
+
     [self initQueue];
     
+    os_unfair_recursive_lock_lock(&_deviceLock);
     if (_opened) {
         [_queue start];
     }
-    
+    os_unfair_recursive_lock_unlock(&_deviceLock);
     return kIOReturnSuccess;
 }
 
-- (void)releaseOOBReport:(uint64_t)reportAddress
+- (void)releaseReport:(uint64_t)reportAddress
 {
     // Release report from kernel mapping.
     uint64_t inputs[] = {reportAddress};
@@ -1366,14 +1662,14 @@ static IOReturn _setInputReportWithTimeStampCallback(void *iunknown,
     };
     
     _properties = [[NSMutableDictionary alloc] init];
-    
+    _deviceLock = OS_UNFAIR_RECURSIVE_LOCK_INIT;
+    _callbackLock = OS_UNFAIR_RECURSIVE_LOCK_INIT;
+
     return self;
 }
 
 - (void)dealloc
 {
-    free(_device);
-
     if (_runLoopSource) {
         CFRelease(_runLoopSource);
     }
@@ -1397,6 +1693,14 @@ static IOReturn _setInputReportWithTimeStampCallback(void *iunknown,
     if (_service) {
         IOObjectRelease(_service);
     }
+
+    for (NSValue *contextValue in [_pendingCallbacks copy]) {
+        AsyncReportContext *context = [contextValue pointerValue];
+        free(context);
+    }
+    [_pendingCallbacks removeAllObjects];
+
+    free(_device);
 }
 
 @end

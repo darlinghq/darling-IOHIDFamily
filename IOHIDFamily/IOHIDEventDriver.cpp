@@ -38,6 +38,9 @@
 #include <IOKit/hidsystem/IOHIDShared.h>
 #include "IOHIDEventServiceKeys.h"
 #include "IOHIDFamilyPrivate.h"
+#include "IOHIDEventData.h"
+#include <IOKit/IOKitKeysPrivate.h>
+#include <math.h>
 
 enum {
     kIOHIDEventDriverDebugSkipGCAuth    = 0x00000001
@@ -87,7 +90,6 @@ enum {
 #define GAME_CONTROLLER_EXTENDED_MASK (0x000270C0 | GAME_CONTROLLER_STANDARD_MASK)
 #define GAME_CONTROLLER_FORM_FITTING_MASK (0x1000000)
 
-
 //===========================================================================
 // EventElementCollection class
 class EventElementCollection: public OSObject
@@ -112,9 +114,9 @@ EventElementCollection * EventElementCollection::candidate(IOHIDElement * gestur
     
     result = new EventElementCollection;
     
-    require(result, exit);
+    __Require(result, exit);
     
-    require_action(result->init(), exit, result=NULL);
+    __Require_Action(result->init(), exit, result=NULL);
     
     result->collection = gestureCollection;
     
@@ -122,7 +124,7 @@ EventElementCollection * EventElementCollection::candidate(IOHIDElement * gestur
         result->collection->retain();
     
     result->elements = OSArray::withCapacity(4);
-    require_action(result->elements, exit, OSSafeReleaseNULL(result));
+    __Require_Action(result->elements, exit, OSSafeReleaseNULL(result));
     
 exit:
     return result;
@@ -168,11 +170,6 @@ class DigitizerTransducer: public EventElementCollection
 public:
 
     uint32_t  type;
-    uint32_t  touch;
-    boolean_t inRange;
-    IOFixed   X;
-    IOFixed   Y;
-    IOFixed   Z;
   
     static DigitizerTransducer * transducer(uint32_t type, IOHIDElement * parent);
     
@@ -187,21 +184,18 @@ DigitizerTransducer * DigitizerTransducer::transducer(uint32_t digitzerType, IOH
     
     result = new DigitizerTransducer;
     
-    require(result, exit);
+    __Require(result, exit);
     
-    require_action(result->init(), exit, result=NULL);
+    __Require_Action(result->init(), exit, result=NULL);
     
     result->type        = digitzerType;
     result->collection  = digitizerCollection;
-    result->touch       = 0;
-    result->X = result->Y = result->Z = 0;
-    result->inRange     = false;
   
     if ( result->collection )
         result->collection->retain();
     
     result->elements = OSArray::withCapacity(4);
-    require_action(result->elements, exit, OSSafeReleaseNULL(result));
+    __Require_Action(result->elements, exit, OSSafeReleaseNULL(result));
     
 exit:
     return result;
@@ -218,6 +212,48 @@ OSDictionary * DigitizerTransducer::copyProperties() const
         }
     }
     return tempDictionary;
+}
+
+//===========================================================================
+// TransducerState class
+// Created to disassociate transducer state with specific collections when transducer ID is available
+class TransducerState: public OSObject
+{
+    OSDeclareDefaultStructors(TransducerState)
+public:
+    boolean_t indexedByElement;
+    uint32_t  index;
+    boolean_t touch;
+    boolean_t inRange;
+    IOFixed   X;
+    IOFixed   Y;
+    IOFixed   Z;
+
+    static TransducerState * newState(boolean_t indexed, uint32_t index);
+};
+
+OSDefineMetaClassAndStructors(TransducerState, OSObject)
+
+TransducerState * TransducerState::newState(boolean_t indexed, uint32_t index)
+{
+    TransducerState * result = NULL;
+
+    result = new TransducerState;
+
+    __Require(result, exit);
+
+    __Require_Action(result->init(), exit, result=NULL);
+
+    result->indexedByElement = indexed;
+    result->index            = index;
+    result->touch            = false;
+    result->inRange          = false;
+    result->X                = 0;
+    result->Y                = 0;
+    result->Z                = 0;
+
+exit:
+    return result;
 }
 
 //===========================================================================
@@ -243,6 +279,7 @@ OSDefineMetaClassAndStructors( IOHIDEventDriver, IOHIDEventService )
 #define _accel                          _reserved->accel
 #define _gyro                           _reserved->gyro
 #define _compass                        _reserved->compass
+#define _heartrate                      _reserved->heartrate
 #define _temperature                    _reserved->temperature
 #define _sensorProperty                 _reserved->sensorProperty
 #define _orientation                    _reserved->orientation
@@ -250,6 +287,10 @@ OSDefineMetaClassAndStructors( IOHIDEventDriver, IOHIDEventService )
 #define _proximity                      _reserved->proximity
 #define _workLoop                       _reserved->workLoop
 #define _commandGate                    _reserved->commandGate
+#define _appleVendorSupported           _reserved->appleVendorSupported
+#define _supportedEventsTypeMask        _reserved->supportedEventsTypeMask
+#define _keyboardUsages                 _reserved->keyboardUsages
+#define _vendorUsages                   _reserved->vendorUsages
 
 
 //====================================================================================================
@@ -259,13 +300,11 @@ bool IOHIDEventDriver::init( OSDictionary * dictionary )
 {
     bool result;
     
-    require_action(super::init(dictionary), exit, result=false);
+    __Require_Action(super::init(dictionary), exit, result=false);
 
-    _reserved = IONew(ExpansionData, 1);
+    _reserved = IOMallocType(ExpansionData);
 
-    require_action(_reserved, exit, result=false);
-
-    bzero(_reserved, sizeof(ExpansionData));
+    __Require_Action(_reserved, exit, result=false);
     
     _preferredAxisRemovalPercentage = kDefaultPreferredAxisRemovalPercentage;
     
@@ -283,6 +322,7 @@ void IOHIDEventDriver::free ()
     OSSafeReleaseNULL(_relative.elements);
     OSSafeReleaseNULL(_multiAxis.elements);
     OSSafeReleaseNULL(_digitizer.transducers);
+    OSSafeReleaseNULL(_digitizer.transducerStates);
     OSSafeReleaseNULL(_digitizer.buttons);
     OSSafeReleaseNULL(_digitizer.touchCancelElement);
     OSSafeReleaseNULL(_digitizer.deviceModeElement);
@@ -316,7 +356,10 @@ void IOHIDEventDriver::free ()
     OSSafeReleaseNULL(_proximity.elements);
     OSSafeReleaseNULL(_phase.phaseElements);
     OSSafeReleaseNULL(_phase.longPress);
-    
+    OSSafeReleaseNULL(_heartrate.elements);
+    OSSafeReleaseNULL(_keyboardUsages);
+    OSSafeReleaseNULL(_vendorUsages);
+
 
     if (_commandGate) {
         if ( _workLoop ) {
@@ -329,8 +372,7 @@ void IOHIDEventDriver::free ()
     OSSafeReleaseNULL(_workLoop);
    
     if (_reserved) {
-        IODelete(_reserved, ExpansionData, 1);
-        _reserved = NULL;
+        IOFreeType(_reserved, ExpansionData);
     }
 
     super::free();
@@ -349,38 +391,31 @@ bool IOHIDEventDriver::handleStart(IOService *provider)
     bool            result              = false;
     
     _interface = OSDynamicCast(IOHIDInterface, provider);
-    require(_interface, exit);
+    __Require(_interface, exit);
     
     _workLoop = getWorkLoop();
-    require(_workLoop, exit);
+    __Require(_workLoop, exit);
     
     _workLoop->retain();
     
     _commandGate = IOCommandGate::commandGate(this);
-    require(_commandGate, exit);
-    require_noerr(_workLoop->addEventSource(_commandGate), exit);
+    __Require(_commandGate, exit);
+    __Require_noErr(_workLoop->addEventSource(_commandGate), exit);
     
     // Check to see if this is a product of an IOHIDDeviceShim
     while (NULL != (service = service->getProvider())) {
         if(service->metaCast("IOHIDDeviceShim")) {
-            require(service->metaCast("IOHIDPointingEventDevice") ||
+            __Require(service->metaCast("IOHIDPointingEventDevice") ||
                     service->metaCast("IOHIDKeyboardEventDevice"), exit);
         }
     }
     
-    require_action(_interface->open(this, 0, OSMemberFunctionCast(IOHIDInterface::InterruptReportAction,
+    __Require_Action(_interface->open(this, 0, OSMemberFunctionCast(IOHIDInterface::InterruptReportAction,
                                                            this,
                                                            &IOHIDEventDriver::handleInterruptReport), NULL), exit,
-                   HIDLogError("0x%llx: IOHIDEventDriver failed to open IOHIDInterface", getRegistryEntryID()));
-    
-    obj = _interface->copyProperty("BootProtocol");
-    
-    if (OSDynamicCast(OSNumber, obj)) {
-        setProperty("BootProtocol", ((OSNumber *)obj)->unsigned32BitValue());
-    }
-    OSSafeReleaseNULL(obj);
-    
-    _authenticatedDevice = true;
+                   HIDServiceLogError("failed to open %s:0x%llx", _interface->getName(), _interface->getRegistryEntryID()));
+
+    _authenticatedDevice = false;
     
     obj = copyProperty(kIOHIDAbsoluteAxisBoundsRemovalPercentage, gIOServicePlane);
     if (OSDynamicCast(OSNumber, obj)) {
@@ -389,20 +424,20 @@ bool IOHIDEventDriver::handleStart(IOService *provider)
     OSSafeReleaseNULL(obj);
     
     // Get array of blessed vendor keyboard usages.
-    require_action(getBlessedUsagePairs(), exit, HIDLogError("Error parsing the blessed usage pair array!"));
+    __Require_Action(getBlessedUsagePairs(), exit, HIDServiceLogError("Error parsing the blessed usage pair array!"));
     
-    _keyboard.appleVendorSupported = getProperty(kIOHIDAppleVendorSupported, gIOServicePlane);
+    _appleVendorSupported = getProperty(kIOHIDAppleVendorSupported, gIOServicePlane);
     
     elements = _interface->createMatchingElements();
-    require(elements, exit);
+    __Require(elements, exit);
     
-    require_action(parseElements(elements, bootProtocol), exit,
-                   HIDLogError("0x%llx: IOHIDEventDriver failed to parse elements.", getRegistryEntryID()));
+    __Require_Action(parseElements(elements, bootProtocol), exit,
+                   HIDServiceLogError("failed to parse elements."));
 
     debugSerializer = OSSerializer::forTarget(this, OSMemberFunctionCast(OSSerializerCallback,
                                                                          this,
                                                                          &IOHIDEventDriver::serializeDebugState));
-    require(debugSerializer, exit);
+    __Require(debugSerializer, exit);
     
     setProperty("DebugState", debugSerializer);
     
@@ -410,7 +445,7 @@ bool IOHIDEventDriver::handleStart(IOService *provider)
     
 exit:
     if (!result) {
-        HIDLogError("0x%llx: IOHIDEventDriver start failed.", getRegistryEntryID());
+        HIDServiceLogError("start failed.");
         provider->close(this);
     }
     
@@ -532,13 +567,13 @@ bool IOHIDEventDriver::getBlessedUsagePairs()
 
     // If there are no blessed pairs, exit with no error.
     obj = getProperty(kIOHIDEventDriverBlessedUsagePairsKey, gIOServicePlane);
-    require_action_quiet(obj, exit, ret = true);
+    __Require_Action_Quiet(obj, exit, ret = true);
 
     pairs = OSDynamicCast(OSArray, obj);
-    require(pairs, exit);
+    __Require(pairs, exit);
 
     ret = setProperty(kIOHIDEventDriverBlessedUsagePairsKey, pairs);
-    require(ret, exit);
+    __Require(ret, exit);
 
     _keyboard.blessedUsagePairs = pairs;
     _keyboard.blessedUsagePairs->retain();
@@ -560,7 +595,7 @@ bool IOHIDEventDriver::parseElements ( OSArray* elementArray, UInt32 bootProtoco
     if ( bootProtocol == kBootProtocolMouse )
         _bootSupport = kBootMouse;
     
-    require_action(elementArray, exit, result = false);
+    __Require_Action(elementArray, exit, result = false);
 
     _supportedElements = elementArray;
     _supportedElements->retain();
@@ -603,7 +638,8 @@ bool IOHIDEventDriver::parseElements ( OSArray* elementArray, UInt32 bootProtoco
                 parseTemperatureElement (element) ||
                 parseDeviceOrientationElement (element) ||
                 parsePhaseElement(element) ||
-                parseSensorPropertyElement (element)
+                parseSensorPropertyElement (element) ||
+                parseHeartRateElement (element)
                 ) {
             result = true;
             continue;
@@ -621,7 +657,7 @@ bool IOHIDEventDriver::parseElements ( OSArray* elementArray, UInt32 bootProtoco
             }
             if ( !pendingButtonElements ) {
                 pendingButtonElements = OSArray::withCapacity(4);
-                require_action(pendingButtonElements, exit, result = false);
+                __Require_Action(pendingButtonElements, exit, result = false);
             }
             pendingButtonElements->setObject(element);
             continue;
@@ -629,7 +665,7 @@ bool IOHIDEventDriver::parseElements ( OSArray* elementArray, UInt32 bootProtoco
         
         if ( !pendingElements ) {
             pendingElements = OSArray::withCapacity(4);
-            require_action(pendingElements, exit, result = false);
+            __Require_Action(pendingElements, exit, result = false);
         }
         
         pendingElements->setObject(element);
@@ -703,8 +739,33 @@ bool IOHIDEventDriver::parseElements ( OSArray* elementArray, UInt32 bootProtoco
     setSensorProperties();
     setDeviceOrientationProperties();
     setSurfaceDimensions();
+    setHeartRateProperties();
 
-    
+    setProperty(kIOHIDSupportedEventMaskKey, _supportedEventsTypeMask, 64);
+
+    HIDServiceLogDebug("keyboard: %d digitizer: %d gameController: %d multiAxis: %d proximity: %d relative: %d scroll: %d led: %d unicode: %d %d"
+                       "compass: %d orientation %d %d vendor (child): %d vendor (primary): %d biometric: %d gyro: %d temperature: %d accel: %d heartrate:%d",
+                       _keyboard.elements ? _keyboard.elements->getCount() : 0,
+                       _digitizer.transducers ? _digitizer.transducers->getCount() : 0,
+                       _gameController.elements ? _gameController.elements->getCount() : 0,
+                       _multiAxis.elements ? _multiAxis.elements->getCount() : 0,
+                       _proximity.elements ? _proximity.elements->getCount() : 0,
+                       _relative.elements ? _relative.elements->getCount() : 0,
+                       _scroll.elements ? _scroll.elements->getCount() : 0,
+                       _led.elements ? _led.elements->getCount() : 0,
+                       _unicode.legacyElements ? _unicode.legacyElements->getCount() : 0,
+                       _unicode.gesturesCandidates ? _unicode.gesturesCandidates->getCount() : 0,
+                       _compass.elements ? _compass.elements->getCount() : 0,
+                       _orientation.cmElements ? _orientation.cmElements->getCount() : 0,
+                       _orientation.tiltElements ? _orientation.tiltElements->getCount() : 0,
+                       _vendorMessage.childElements ? _vendorMessage.childElements->getCount() : 0,
+                       _vendorMessage.primaryElements ? _vendorMessage.primaryElements->getCount() : 0,
+                       _biometric.elements ? _biometric.elements->getCount() : 0,
+                       _gyro.elements ? _gyro.elements->getCount() : 0,
+                       _temperature.elements ? _temperature.elements->getCount() : 0,
+                       _accel.elements ? _accel.elements->getCount() : 0,
+                       _heartrate.elements ? _heartrate.elements->getCount() : 0);
+
 exit:
 
     if ( pendingElements )
@@ -727,14 +788,14 @@ void IOHIDEventDriver::setSurfaceDimensions()
     
     OSDictionary * dimensions = OSDictionary::withCapacity(2);
     
-    require(dimensions,exit);
-    require_action(_digitizer.transducers, exit, HIDLogError("Invalid digitizer transducer"));
+    __Require(dimensions,exit);
+    __Require_Action(_digitizer.transducers, exit, HIDServiceLogError("Invalid digitizer transducer"));
     
     // Assuming first transducer will have valid physical dimensions
-    require_action(_digitizer.transducers->getCount() > 0, exit, HIDLogError("Invalid digitizer transducer count"));
+    __Require_Action(_digitizer.transducers->getCount() > 0, exit, HIDServiceLogError("Invalid digitizer transducer count"));
     
     transducer =  OSDynamicCast(DigitizerTransducer, _digitizer.transducers->getObject(0));
-    require_action(transducer->elements, exit, HIDLogError("Invalid digitizer  transducer elements"));
+    __Require_Action(transducer->elements, exit, HIDServiceLogError("Invalid digitizer  transducer elements"));
     
     for (elementIndex=0, elementCount=transducer->elements->getCount(); elementIndex<elementCount; elementIndex++) {
         IOHIDElement * element = OSDynamicCast(IOHIDElement, transducer->elements->getObject(elementIndex));
@@ -787,7 +848,7 @@ exit:
 //====================================================================================================
 void IOHIDEventDriver::processLEDElements()
 {
-    require(_led.elements, exit);
+    __Require(_led.elements, exit);
 
     for (int index = 0; index < _led.elements->getCount(); ++index) {
         IOHIDElement *element = (IOHIDElement *)_led.elements->getObject(index);
@@ -808,13 +869,13 @@ void IOHIDEventDriver::processDigitizerElements()
     DigitizerTransducer *   rootTransducer      = NULL;
     UInt32                  index, count;
     
-    require(_digitizer.transducers, exit);
+    __Require(_digitizer.transducers, exit);
     
     newTransducers = OSArray::withCapacity(4);
-    require(newTransducers, exit);
+    __Require(newTransducers, exit);
     
     orphanedElements = OSArray::withCapacity(4);
-    require(orphanedElements, exit);
+    __Require(orphanedElements, exit);
     
     // RY: Let's check for transducer validity. If there isn't an X axis, odds are
     // this transducer was created due to a malformed descriptor.  In this case,
@@ -863,7 +924,7 @@ void IOHIDEventDriver::processDigitizerElements()
     
     OSSafeReleaseNULL(_digitizer.transducers);
     
-    require(newTransducers->getCount(), exit);
+    __Require(newTransducers->getCount(), exit);
     
     _digitizer.transducers = newTransducers;
     _digitizer.transducers->retain();
@@ -904,8 +965,10 @@ exit:
 void IOHIDEventDriver::processGameControllerElements()
 {
     UInt32 index, count;
+    UInt8 buttonState = 0;
+    UInt8 dPadState   = 0;
     
-    require(_gameController.elements, exit);
+    __Require(_gameController.elements, exit);
     
     _gameController.extended = (_gameController.capable & GAME_CONTROLLER_EXTENDED_MASK) == GAME_CONTROLLER_EXTENDED_MASK;
     _gameController.formFitting = (_gameController.capable & GAME_CONTROLLER_FORM_FITTING_MASK) == GAME_CONTROLLER_FORM_FITTING_MASK;
@@ -913,20 +976,48 @@ void IOHIDEventDriver::processGameControllerElements()
     for (index=0, count=_gameController.elements->getCount(); index<count; index++) {
         IOHIDElement *  element     = OSDynamicCast(IOHIDElement, _gameController.elements->getObject(index));
         UInt32          reportID    = 0;
+        UInt32          usagePage;
+        UInt32          usage;
         
         if ( !element )
             continue;
-        
-        if (element->getUsagePage() == kHIDPage_LEDs) {
-            if (element->getUsage() == kHIDUsage_MFiGameController_LED0)
-                element->setValue(1, kIOHIDValueOptionsUpdateElementValues);
-            continue;
+
+        usagePage = element->getUsagePage();
+        usage     = element->getUsage();
+
+        switch (usagePage) {
+            case kHIDPage_LEDs:
+                if (usage == kHIDUsage_MFiGameController_LED0) {
+                    element->setValue(1, kIOHIDValueOptionsUpdateElementValues);
+                }
+                continue;
+
+            case kHIDPage_GenericDesktop:
+                switch (usage) {
+                    case kHIDUsage_GD_DPadUp:
+                    case kHIDUsage_GD_DPadDown:
+                    case kHIDUsage_GD_DPadLeft:
+                    case kHIDUsage_GD_DPadRight:
+                        dPadState |= (1 << (usage - kHIDUsage_GD_DPadUp));
+                    default:
+                        break;
+                }
+
+            case kHIDPage_Button:
+                if (usage <= kHIDUsage_Button_8) {
+                    buttonState |= (1 << (usage - kHIDUsage_Button_1));
+                }
         }
         
         reportID = element->getReportID();
  
         if ( reportID > _gameController.sendingReportID )
             _gameController.sendingReportID = reportID;
+    }
+
+    // Hack to determine if a GC is MFi on MacOS
+    if (!_authenticatedDevice || buttonState != 0xFF || dPadState != 0xF) {
+        _authenticatedDevice = false;
     }
     
 exit:
@@ -940,7 +1031,7 @@ void IOHIDEventDriver::processMultiAxisElements()
 {
     UInt32 translationMask, rotationMask, index, count;
     
-    require(_multiAxis.elements, exit);
+    __Require(_multiAxis.elements, exit);
     
     translationMask = (1<<GET_AXIS_INDEX(kHIDUsage_GD_X)) | (1<<GET_AXIS_INDEX(kHIDUsage_GD_Y));
     rotationMask    = (1<<GET_AXIS_INDEX(kHIDUsage_GD_Rx)) | (1<<GET_AXIS_INDEX(kHIDUsage_GD_Ry));
@@ -1006,12 +1097,14 @@ void IOHIDEventDriver::setRelativeProperties()
 {
     OSDictionary * properties = OSDictionary::withCapacity(4);
     
-    require(properties, exit);
-    require(_relative.elements, exit);
+    __Require(properties, exit);
+    __Require(_relative.elements, exit);
 
     properties->setObject(kIOHIDElementKey, _relative.elements);
     
     setProperty("RelativePointer", properties);
+
+    _supportedEventsTypeMask |= IOHIDEventTypeMask(kIOHIDEventTypePointer);
 
 exit:
     OSSafeReleaseNULL(properties);
@@ -1024,8 +1117,8 @@ void IOHIDEventDriver::setDigitizerProperties()
 {
     OSDictionary * properties = OSDictionary::withCapacity(4);
     
-    require(properties, exit);
-    require(_digitizer.transducers, exit);
+    __Require(properties, exit);
+    __Require(_digitizer.transducers, exit);
 
     if (conformTo (kHIDPage_AppleVendor, kHIDUsage_AppleVendor_DFR) || conformTo(kHIDPage_Digitizer, kHIDUsage_Dig_TouchPad) || getProperty(kIOHIDDigitizerCollectionDispatchKey, gIOServicePlane) == kOSBooleanTrue) {
         _digitizer.collectionDispatch = true;
@@ -1043,6 +1136,8 @@ void IOHIDEventDriver::setDigitizerProperties()
     }
   
     setProperty("Digitizer", properties);
+
+    _supportedEventsTypeMask |= IOHIDEventTypeMask(kIOHIDEventTypeDigitizer);
     
 exit:
     OSSafeReleaseNULL(properties);
@@ -1056,13 +1151,13 @@ void IOHIDEventDriver::setGameControllerProperties()
     OSDictionary *  properties  = OSDictionary::withCapacity(4);
     OSNumber *      number      = NULL;
     
-    require(properties, exit);
-    require(_gameController.elements, exit);
+    __Require(properties, exit);
+    __Require(_gameController.elements, exit);
     
     properties->setObject(kIOHIDElementKey, _gameController.elements);
     
     number = OSNumber::withNumber(_gameController.capable, 32);
-    require(number, exit);
+    __Require(number, exit);
 
     properties->setObject("GameControllerCapabilities", number);
     OSSafeReleaseNULL(number);
@@ -1070,7 +1165,7 @@ void IOHIDEventDriver::setGameControllerProperties()
     setProperty("GameControllerPointer", properties);
     
     number = OSNumber::withNumber(_gameController.extended ? kIOHIDGameControllerTypeExtended : kIOHIDGameControllerTypeStandard, 32);
-    require(number, exit);
+    __Require(number, exit);
 
     setProperty(kIOHIDGameControllerTypeKey, number);
     OSSafeReleaseNULL(number);
@@ -1078,7 +1173,9 @@ void IOHIDEventDriver::setGameControllerProperties()
     if (_gameController.formFitting) {
         setProperty(kIOHIDGameControllerFormFittingKey, kOSBooleanTrue);
     }
-    
+
+    _supportedEventsTypeMask |= IOHIDEventTypeMask(kIOHIDEventTypeGameController);
+
 exit:
     OSSafeReleaseNULL(properties);
 }
@@ -1091,18 +1188,20 @@ void IOHIDEventDriver::setMultiAxisProperties()
     OSDictionary *  properties  = OSDictionary::withCapacity(4);
     OSNumber *      number      = NULL;
     
-    require(properties, exit);
-    require(_multiAxis.elements, exit);
+    __Require(properties, exit);
+    __Require(_multiAxis.elements, exit);
     
     properties->setObject(kIOHIDElementKey, _multiAxis.elements);
     
     number = OSNumber::withNumber(_multiAxis.capable, 32);
-    require(number, exit);
+    __Require(number, exit);
     
     properties->setObject("AxisCapabilities", number);
-    
+
     setProperty("MultiAxisPointer", properties);
-    
+
+    _supportedEventsTypeMask |= IOHIDEventTypeMask(kIOHIDEventTypeMultiAxisPointer);
+
 exit:
     OSSafeReleaseNULL(number);
     OSSafeReleaseNULL(properties);
@@ -1115,13 +1214,15 @@ void IOHIDEventDriver::setScrollProperties()
 {
     OSDictionary * properties = OSDictionary::withCapacity(4);
     
-    require(properties, exit);
-    require(_scroll.elements, exit);
+    __Require(properties, exit);
+    __Require(_scroll.elements, exit);
     
     properties->setObject(kIOHIDElementKey, _scroll.elements);
     
     setProperty("Scroll", properties);
-    
+
+    _supportedEventsTypeMask |= IOHIDEventTypeMask(kIOHIDEventTypeScroll);
+
 exit:
     OSSafeReleaseNULL(properties);
 }
@@ -1133,13 +1234,15 @@ void IOHIDEventDriver::setLEDProperties()
 {
     OSDictionary * properties = OSDictionary::withCapacity(4);
     
-    require(properties, exit);
-    require(_led.elements, exit);
+    __Require(properties, exit);
+    __Require(_led.elements, exit);
     
     properties->setObject(kIOHIDElementKey, _led.elements);
     
     setProperty("LED", properties);
-    
+
+    _supportedEventsTypeMask |= IOHIDEventTypeMask(kIOHIDEventTypeLED);
+
 exit:
     OSSafeReleaseNULL(properties);
 }
@@ -1151,15 +1254,21 @@ void IOHIDEventDriver::setKeyboardProperties()
 {
     OSDictionary * properties = OSDictionary::withCapacity(4);
     
-    require(properties, exit);
-    require(_keyboard.elements, exit);
+    __Require(properties, exit);
+    __Require(_keyboard.elements, exit);
     
     properties->setObject(kIOHIDElementKey, _keyboard.elements);
     
     setProperty("Keyboard", properties);
-    
+
+    if (_keyboardUsages) {
+        setProperty(kIOHIDSupportedKeyboardUsagePairsKey, _keyboardUsages);
+    }
+
+    _supportedEventsTypeMask |= IOHIDEventTypeMask(kIOHIDEventTypeKeyboard);
+
 exit:
-    
+
     OSSafeReleaseNULL(properties);
 }
 
@@ -1171,10 +1280,10 @@ void IOHIDEventDriver::setUnicodeProperties()
     OSDictionary * properties = NULL;
     OSSerializer * serializer = NULL;
     
-    require(_unicode.legacyElements || _unicode.gesturesCandidates, exit);
+    __Require(_unicode.legacyElements || _unicode.gesturesCandidates, exit);
     
     properties = OSDictionary::withCapacity(4);
-    require(properties, exit);
+    __Require(properties, exit);
 
     if ( _unicode.legacyElements ) {
         OSNumber * number = OSNumber::withNumber(_unicode.legacyElements->getCount(), 32);
@@ -1189,12 +1298,14 @@ void IOHIDEventDriver::setUnicodeProperties()
     if ( _unicode.gestureStateElement ) {
         properties->setObject("GestureCharacterStateElement", _unicode.gestureStateElement);
         serializer = OSSerializer::forTarget(this, OSMemberFunctionCast(OSSerializerCallback, this, &IOHIDEventDriver::serializeCharacterGestureState));
-        require(serializer, exit);
+        __Require(serializer, exit);
         setProperty(kIOHIDDigitizerGestureCharacterStateKey, serializer);
     }
-    
+
     setProperty("Unicode", properties);
-    
+
+    _supportedEventsTypeMask |= IOHIDEventTypeMask(kIOHIDEventTypeUnicode);
+
 exit:
     OSSafeReleaseNULL(serializer);
     OSSafeReleaseNULL(properties);
@@ -1221,6 +1332,14 @@ void IOHIDEventDriver::setVendorMessageProperties()
             OSSafeReleaseNULL(properties);
         }
     }
+
+    if (_vendorUsages) {
+        setProperty(kIOHIDSupportedVendorUsagePairsKey, _vendorUsages);
+    }
+
+    if (_vendorMessage.childElements || _vendorMessage.primaryElements) {
+        _supportedEventsTypeMask |= IOHIDEventTypeMask(kIOHIDEventTypeVendorDefined);
+    }
 }
 
 //====================================================================================================
@@ -1230,13 +1349,15 @@ void IOHIDEventDriver::setBiometricProperties()
 {
     OSDictionary *properties = OSDictionary::withCapacity(1);
     
-    require(properties, exit);
-    require(_biometric.elements, exit);
+    __Require(properties, exit);
+    __Require(_biometric.elements, exit);
     
     properties->setObject(kIOHIDElementKey, _biometric.elements);
     
     setProperty("Biometric", properties);
-    
+
+    _supportedEventsTypeMask |= IOHIDEventTypeMask(kIOHIDEventTypeBiometric);
+
 exit:
     OSSafeReleaseNULL(properties);
 }
@@ -1248,13 +1369,16 @@ void IOHIDEventDriver::setAccelProperties()
 {
     OSDictionary *properties = OSDictionary::withCapacity(1);
     
-    require(properties, exit);
-    require(_accel.elements, exit);
+    __Require(properties, exit);
+    __Require(_accel.elements, exit);
     
     properties->setObject(kIOHIDElementKey, _accel.elements);
     
     setProperty("Accel", properties);
-    
+    setProperty("SupportsAccelEvents", kOSBooleanTrue);
+
+    _supportedEventsTypeMask |= IOHIDEventTypeMask(kIOHIDEventTypeAccelerometer);
+
 exit:
     OSSafeReleaseNULL(properties);
 }
@@ -1266,13 +1390,16 @@ void IOHIDEventDriver::setGyroProperties()
 {
     OSDictionary *properties = OSDictionary::withCapacity(1);
     
-    require(properties, exit);
-    require(_gyro.elements, exit);
+    __Require(properties, exit);
+    __Require(_gyro.elements, exit);
     
     properties->setObject(kIOHIDElementKey, _gyro.elements);
     
     setProperty("Gyro", properties);
-    
+    setProperty("SupportsGyroEvents", kOSBooleanTrue);
+
+    _supportedEventsTypeMask |= IOHIDEventTypeMask(kIOHIDEventTypeGyro);
+
 exit:
     OSSafeReleaseNULL(properties);
 }
@@ -1285,13 +1412,15 @@ void IOHIDEventDriver::setCompassProperties()
 {
     OSDictionary *properties = OSDictionary::withCapacity(1);
     
-    require(properties, exit);
-    require(_compass.elements, exit);
+    __Require(properties, exit);
+    __Require(_compass.elements, exit);
     
     properties->setObject(kIOHIDElementKey, _compass.elements);
     
     setProperty("Compass", properties);
-    
+
+    _supportedEventsTypeMask |= IOHIDEventTypeMask(kIOHIDEventTypeCompass);
+
 exit:
     OSSafeReleaseNULL(properties);
 }
@@ -1304,13 +1433,15 @@ void IOHIDEventDriver::setTemperatureProperties()
 {
     OSDictionary *properties = OSDictionary::withCapacity(1);
     
-    require(properties, exit);
-    require(_temperature.elements, exit);
+    __Require(properties, exit);
+    __Require(_temperature.elements, exit);
     
     properties->setObject(kIOHIDElementKey, _temperature.elements);
     
     setProperty("Temperature", properties);
-    
+
+    _supportedEventsTypeMask |= IOHIDEventTypeMask(kIOHIDEventTypeTemperature);
+
 exit:
     OSSafeReleaseNULL(properties);
 }
@@ -1324,7 +1455,7 @@ void IOHIDEventDriver::setSensorProperties()
     OSDictionary * properties           = OSDictionary::withCapacity(2);
     UInt32         sensorPropertyCaps   = 0;
     
-    require(properties, exit);
+    __Require(properties, exit);
 
     if (_sensorProperty.reportInterval) {
         properties->setObject("ReportInterval", _sensorProperty.reportInterval);
@@ -1362,7 +1493,7 @@ void IOHIDEventDriver::setDeviceOrientationProperties()
     OSArray * elements          = OSArray::withCapacity(1);
     OSDictionary * properties   = OSDictionary::withCapacity(1);
     
-    require(properties && elements, exit);
+    __Require(properties && elements, exit);
     
     if (_orientation.cmElements) {
         elements->merge (_orientation.cmElements);
@@ -1375,8 +1506,10 @@ void IOHIDEventDriver::setDeviceOrientationProperties()
     if (elements->getCount()) {
         properties->setObject(kIOHIDElementKey, elements);
         setProperty("DeviceOrientation", properties);
+
+        _supportedEventsTypeMask |= IOHIDEventTypeMask(kIOHIDEventTypeOrientation);
     }
-   
+
 exit:
 
     OSSafeReleaseNULL(properties);
@@ -1384,6 +1517,25 @@ exit:
 
 }
 
+//====================================================================================================
+// IOHIDEventDriver::seHeartRateProperties
+//====================================================================================================
+void IOHIDEventDriver::setHeartRateProperties()
+{
+    OSDictionary *properties = OSDictionary::withCapacity(1);
+    
+    __Require(properties, exit);
+    __Require(_heartrate.elements, exit);
+    
+    properties->setObject(kIOHIDElementKey, _heartrate.elements);
+    
+    setProperty("HeartRate", properties);
+
+    _supportedEventsTypeMask |= IOHIDEventTypeMask(kIOHIDEventTypeHeartRate);
+
+exit:
+    OSSafeReleaseNULL(properties);
+}
 
 //====================================================================================================
 // IOHIDEventDriver::conformTo
@@ -1478,12 +1630,12 @@ bool IOHIDEventDriver::serializeCharacterGestureState(void * , OSSerialize * ser
     UInt32      value   = 0;
     bool        result  = false;
     
-    require(_unicode.gestureStateElement, exit);
+    __Require(_unicode.gestureStateElement, exit);
     
     value = _unicode.gestureStateElement->getValue();
     
     number = OSNumber::withNumber(value, 32);
-    require(number, exit);
+    __Require(number, exit);
     
     result = number->serialize(serializer);
     
@@ -1512,8 +1664,9 @@ IOReturn IOHIDEventDriver::setProperties( OSObject * properties )
     OSDictionary *  propertyDict    = OSDynamicCast(OSDictionary, properties);
     OSBoolean *     boolVal         = NULL;
     OSNumber *      numberVal       = NULL;
+    OSObject *      objVal          = NULL;
 
-    require(propertyDict, exit);
+    __Require(propertyDict, exit);
     
     if (_unicode.gestureStateElement && (boolVal = OSDynamicCast(OSBoolean, propertyDict->getObject(kIOHIDDigitizerGestureCharacterStateKey)))) {
         dispatch_workloop_sync ({
@@ -1548,25 +1701,33 @@ IOReturn IOHIDEventDriver::setProperties( OSObject * properties )
     
     if (_digitizer.surfaceSwitch && (boolVal = OSDynamicCast(OSBoolean, propertyDict->getObject(kIOHIDDigitizerSurfaceSwitchKey)))) {
         dispatch_workloop_sync ({
-            HIDLog("Set %s value %d", kIOHIDDigitizerSurfaceSwitchKey, (boolVal == kOSBooleanTrue) ? 1 : 0);
+            HIDServiceLog("Set %s value %d", kIOHIDDigitizerSurfaceSwitchKey, (boolVal == kOSBooleanTrue) ? 1 : 0);
             _digitizer.surfaceSwitch->setValue(boolVal == kOSBooleanTrue ? 1 : 0, kIOHIDValueOptionsUpdateElementValues);
         });
     }
 
-    if (_keyboard.keyboardPower && (boolVal = OSDynamicCast(OSBoolean, propertyDict->getObject(kIOHIDKeyboardEnabledKey)))) {
-        dispatch_workloop_sync ({
-            HIDLog("Set %s value %d", kIOHIDKeyboardEnabledKey, (boolVal == kOSBooleanTrue) ? 1 : 0);
-            _keyboard.keyboardPower->setValue((boolVal == kOSBooleanTrue) ? 1 : 0, kIOHIDValueOptionsUpdateElementValues);
+    if (_keyboard.keyboardPower) {
+        if ((objVal = propertyDict->getObject(kIOHIDKeyboardEnabledEventKey))) {
+            setProperty(kIOHIDKeyboardEnabledEventKey, objVal);
+        }
+        if ((boolVal = OSDynamicCast(OSBoolean, propertyDict->getObject(kIOHIDKeyboardEnabledByEventKey)))) {
+            setProperty(kIOHIDKeyboardEnabledByEventKey, boolVal);
+        }
+        if ((boolVal = OSDynamicCast(OSBoolean, propertyDict->getObject(kIOHIDKeyboardEnabledKey)))) {
+            dispatch_workloop_sync ({
+                HIDServiceLog("Set %s value %d", kIOHIDKeyboardEnabledKey, (boolVal == kOSBooleanTrue) ? 1 : 0);
+                _keyboard.keyboardPower->setValue((boolVal == kOSBooleanTrue) ? 1 : 0, kIOHIDValueOptionsUpdateElementValues);
 
-            setProperty(kIOHIDKeyboardEnabledKey, boolVal);
+                setProperty(kIOHIDKeyboardEnabledKey, boolVal);
             
-            dispatchKeyboardEvent(mach_absolute_time(),
-                                  kHIDPage_KeyboardOrKeypad,
-                                  kHIDUsage_KeyboardPower,
-                                  (boolVal == kOSBooleanTrue) ? 1 : 0);
+                dispatchKeyboardEvent(mach_absolute_time(),
+                                      kHIDPage_KeyboardOrKeypad,
+                                      kHIDUsage_KeyboardPower,
+                                      (boolVal == kOSBooleanTrue) ? 1 : 0);
             
-            result = kIOReturnSuccess;
-        });
+                result = kIOReturnSuccess;
+            });
+        }
     }
 
 exit:
@@ -1588,14 +1749,14 @@ IOHIDEvent * IOHIDEventDriver::copyEvent(IOHIDEventType type, IOHIDEvent * match
     UInt32          usage;
 
     if (type == kIOHIDEventTypeKeyboard) {
-        require(matching && _keyboard.elements, exit);
+        __Require(matching && _keyboard.elements, exit);
         usagePage   = matching->getIntegerValue(kIOHIDEventFieldKeyboardUsagePage);
         usage       = matching->getIntegerValue(kIOHIDEventFieldKeyboardUsage);
 
         for (unsigned int index = 0; index < _keyboard.elements->getCount(); index++)
         {
             IOHIDElement * element = OSDynamicCast(IOHIDElement, _keyboard.elements->getObject(index));
-            require(element, exit);
+            __Require(element, exit);
 
             if ( usagePage != element->getUsagePage() || usage != element->getUsage() )
                 continue;
@@ -1658,7 +1819,7 @@ IOHIDEvent * IOHIDEventDriver::copyEvent(IOHIDEventType type, IOHIDEvent * match
             }
         }
     } else if (type == kIOHIDEventTypeVendorDefined) {
-        require(matching, exit);
+        __Require(matching, exit);
         
         usagePage   = matching->getIntegerValue(kIOHIDEventFieldVendorDefinedUsagePage);
         usage       = matching->getIntegerValue(kIOHIDEventFieldVendorDefinedUsage);
@@ -1703,44 +1864,37 @@ exit:
 
 IOHIDEvent *IOHIDEventDriver::copyMatchingEvent(OSDictionary *matching)
 {
-    IOHIDEvent *event = NULL;
-    OSNumber *eventTypeNum = NULL;
-    OSNumber *usagePageNum = NULL;
-    OSNumber *usageNum = NULL;
-    uint32_t eventType = 0;
-    uint32_t usagePage = 0;
-    uint32_t usage = 0;
-    
-    require(matching, exit);
-    
-    eventTypeNum = OSDynamicCast(OSNumber, matching->getObject(kIOHIDEventTypeKey));
-    require(eventTypeNum, exit);
-    eventType = eventTypeNum->unsigned32BitValue();
-    
-    usagePageNum = OSDynamicCast(OSNumber, matching->getObject(kIOHIDUsagePageKey));
-    require(usagePageNum, exit);
-    usagePage = usagePageNum->unsigned32BitValue();
-    
-    usageNum = OSDynamicCast(OSNumber, matching->getObject(kIOHIDUsageKey));
-    require(usageNum, exit);
-    usage = usageNum->unsigned32BitValue();
-    
-    if (eventType == kIOHIDEventTypeKeyboard) {
-        require(_keyboard.elements, exit);
-        
-        for (unsigned int index = 0; index < _keyboard.elements->getCount(); index++) {
-            IOHIDElement *element = OSDynamicCast(IOHIDElement, _keyboard.elements->getObject(index));
-            require(element, exit);
-            
-            if (usagePage != element->getUsagePage() || usage != element->getUsage())
-                continue;
-            
-            event = IOHIDEvent::keyboardEvent(element->getTimeStamp(), usagePage, usage, element->getValue());
-            break;
+    IOHIDEvent *event = nullptr;
+    OSNumber *eventTypeNum = nullptr;
+
+    if (nullptr != matching &&
+        nullptr != (eventTypeNum = OSDynamicCast(OSNumber, matching->getObject(kIOHIDEventTypeKey)))) {
+        uint32_t eventType = eventTypeNum->unsigned32BitValue();
+
+        if (kIOHIDEventTypeKeyboard == eventType) {
+            OSNumber *usagePageNum = OSDynamicCast(OSNumber, matching->getObject(kIOHIDUsagePageKey));
+            OSNumber *usageNum = OSDynamicCast(OSNumber, matching->getObject(kIOHIDUsageKey));
+
+            if (nullptr != usagePageNum && nullptr != usageNum && nullptr != _keyboard.elements) {
+                uint32_t usagePage = usagePageNum->unsigned32BitValue();
+                uint32_t usage = usageNum->unsigned32BitValue();
+
+                for (unsigned int index = 0; index < _keyboard.elements->getCount(); index++) {
+                    IOHIDElement *element = OSDynamicCast(IOHIDElement, _keyboard.elements->getObject(index));
+
+                    if (nullptr == element || usagePage != element->getUsagePage() || usage != element->getUsage())
+                        continue;
+
+                    event = IOHIDEvent::keyboardEvent(element->getTimeStamp(), usagePage, usage, element->getValue());
+                    break;
+                }
+            }
+        } else if (kIOHIDEventTypeOrientation == eventType) {
+            // Note: Documentation for copyEvent doesn't specify whether matching may be null
+            event = this->copyEvent(eventType, nullptr, 0);
         }
     }
-    
-exit:
+
     return event;
 }
 
@@ -1788,14 +1942,14 @@ bool IOHIDEventDriver::parseDigitizerElement(IOHIDElement * element)
         break;
     }
     
-    require_action(parent, exit, result=false);
+    __Require_Action(parent, exit, result=false);
   
     // Treat only top level button usage as global
     if (parent->getUsagePage() == kHIDPage_Digitizer && element->getUsagePage() == kHIDPage_Button && application) {
         
         if ( !_digitizer.buttons ) {
             _digitizer.buttons = OSArray::withCapacity(4);
-            require(_digitizer.buttons, exit);
+            __Require(_digitizer.buttons, exit);
         }
 
         _digitizer.buttons->setObject(element);
@@ -1805,11 +1959,19 @@ bool IOHIDEventDriver::parseDigitizerElement(IOHIDElement * element)
         // element of transducerIndex 0
     }
     
-    if (element->getUsagePage() == kHIDPage_AppleVendorMultitouch && element->getUsage() == kHIDUsage_AppleVendorMultitouch_TouchCancel) {
-        OSSafeReleaseNULL(_digitizer.touchCancelElement);
-        element->retain();
-        _digitizer.touchCancelElement = element;
-    }
+    if(_appleVendorSupported) {
+         if (element->getUsagePage() == kHIDPage_AppleVendorMultitouch && element->getUsage() == kHIDUsage_AppleVendorMultitouch_NoiseMetric) {
+             OSSafeReleaseNULL(_digitizer.noiseMetric);
+             element->retain();
+             _digitizer.noiseMetric = element;
+         }
+
+         if (element->getUsagePage() == kHIDPage_AppleVendorMultitouch && element->getUsage() == kHIDUsage_AppleVendorMultitouch_TouchCancel) {
+             OSSafeReleaseNULL(_digitizer.touchCancelElement);
+             element->retain();
+             _digitizer.touchCancelElement = element;
+         }
+     }
     
     if (element->getUsagePage() == kHIDPage_Digitizer && element->getUsage() == kHIDUsage_Dig_Untouch) {
         _digitizer.collectionDispatch = true;
@@ -1840,7 +2002,6 @@ bool IOHIDEventDriver::parseDigitizerElement(IOHIDElement * element)
             setProperty(kIOHIDReportIntervalKey, reportInterval, 32);
         }
     }
-    
     
     switch ( parent->getUsage() ) {
         case kHIDUsage_Dig_DeviceSettings:
@@ -1875,7 +2036,7 @@ bool IOHIDEventDriver::parseDigitizerTransducerElement(IOHIDElement * element, I
     bool                    result          = false;
     UInt32                  index, count;
     
-    require(element->getUsage() <= kHIDUsage_MaxUsage, exit);
+    __Require(element->getUsage() <= kHIDUsage_MaxUsage, exit);
     
     switch ( element->getUsagePage() ) {
         case kHIDPage_GenericDesktop:
@@ -1883,23 +2044,23 @@ bool IOHIDEventDriver::parseDigitizerTransducerElement(IOHIDElement * element, I
                 case kHIDUsage_GD_X:
                 case kHIDUsage_GD_Y:
                 case kHIDUsage_GD_Z:
-                    require_action_quiet((element->getFlags() & kIOHIDElementFlagsRelativeMask) == 0, exit, result=false);
+                    __Require_Action_Quiet((element->getFlags() & kIOHIDElementFlagsRelativeMask) == 0, exit, result=false);
                     shouldCalibrate = true;
                     break;
             }
             break;
     }
     
-    require_action(GetReportType(element->getType()) == kIOHIDReportTypeInput, exit, result=false);
+    __Require_Action(GetReportType(element->getType()) == kIOHIDReportTypeInput, exit, result=false);
     
     // If we are coming in through non digitizer origins, only allow this if we don't already have digitizer support
     if ( !parent ) {
-        require_action(!_digitizer.native, exit, result=false);
+        __Require_Action(!_digitizer.native, exit, result=false);
     }
 
     if ( !_digitizer.transducers ) {
         _digitizer.transducers = OSArray::withCapacity(4);
-        require_action(_digitizer.transducers, exit, result=false);
+        __Require_Action(_digitizer.transducers, exit, result=false);
     }
     
     // go through exising transducers
@@ -1937,7 +2098,7 @@ bool IOHIDEventDriver::parseDigitizerTransducerElement(IOHIDElement * element, I
         }
         
         transducer = DigitizerTransducer::transducer(type, parent);
-        require_action(transducer, exit, result=false);
+        __Require_Action(transducer, exit, result=false);
         
         _digitizer.transducers->setObject(transducer);
         transducer->release();
@@ -1959,10 +2120,10 @@ exit:
 bool IOHIDEventDriver::parseGameControllerElement(IOHIDElement * element)
 {
     UInt32 usagePage    = element->getUsagePage();
+    UInt32 usage        = element->getUsage();
     bool   store        = false;
     bool   ret          = false;
-    
-    require(_authenticatedDevice, exit);
+
     
     switch ( usagePage ) {
         case kHIDPage_GenericDesktop:
@@ -1975,16 +2136,23 @@ bool IOHIDEventDriver::parseGameControllerElement(IOHIDElement * element)
             ret = store = true;
             break;
  
-	case kHIDPage_LEDs:
+        case kHIDPage_LEDs:
             store = true;
+            break;
+
+        case kHIDPage_Consumer:
+            switch ( usage ) {
+                case kHIDUsage_Csmr_ACHome:
+                    _authenticatedDevice = true;
+            }
             break;
     }
     
-    require(store, exit);
+    __Require(store, exit);
     
     if ( !_gameController.elements ) {
         _gameController.elements = OSArray::withCapacity(4);
-        require(_gameController.elements, exit);
+        __Require(_gameController.elements, exit);
     }
     
     _gameController.elements->setObject(element);
@@ -2022,11 +2190,11 @@ bool IOHIDEventDriver::parseMultiAxisElement(IOHIDElement * element)
             break;
     }
     
-    require(store, exit);
+    __Require(store, exit);
     
     if ( !_multiAxis.elements ) {
         _multiAxis.elements = OSArray::withCapacity(4);
-        require(_multiAxis.elements, exit);
+        __Require(_multiAxis.elements, exit);
     }
     
     _multiAxis.elements->setObject(element);
@@ -2058,11 +2226,11 @@ bool IOHIDEventDriver::parseRelativeElement(IOHIDElement * element)
             break;
     }
     
-    require(store, exit);
+    __Require(store, exit);
     
     if ( !_relative.elements ) {
         _relative.elements = OSArray::withCapacity(4);
-        require(_relative.elements, exit);
+        __Require(_relative.elements, exit);
     }
     
     _relative.elements->setObject(element);
@@ -2104,11 +2272,11 @@ bool IOHIDEventDriver::parseScrollElement(IOHIDElement * element)
             break;
     }
     
-    require(store, exit);
+    __Require(store, exit);
     
     if ( !_scroll.elements ) {
         _scroll.elements = OSArray::withCapacity(4);
-        require(_scroll.elements, exit);
+        __Require(_scroll.elements, exit);
     }
     
     _scroll.elements->setObject(element);
@@ -2126,18 +2294,18 @@ bool IOHIDEventDriver::parseLEDElement(IOHIDElement * element)
     UInt32 usage        = element->getUsage();
     bool   store        = false;
 
-    require(usage <= kHIDUsage_MaxUsage, exit);
+    __Require(usage <= kHIDUsage_MaxUsage, exit);
     switch ( usagePage ) {
         case kHIDPage_LEDs:
             store = true;
             break;
     }
     
-    require(store, exit);
+    __Require(store, exit);
     
     if ( !_led.elements ) {
         _led.elements = OSArray::withCapacity(4);
-        require(_led.elements, exit);
+        __Require(_led.elements, exit);
     }
 
     _led.elements->setObject(element);
@@ -2152,11 +2320,13 @@ exit:
 //====================================================================================================
 bool IOHIDEventDriver::parseKeyboardElement(IOHIDElement * element)
 {
-    UInt32 usagePage    = element->getUsagePage();
-    UInt32 usage        = element->getUsage();
-    bool   store        = false;
+    UInt32 usagePage            = element->getUsagePage();
+    UInt32 usage                = element->getUsage();
+    bool   store                = false;
+    uint64_t usagePairValue     = 0;
+    OSNumber * usagePairNum     = NULL;
 
-    require(usage <= kHIDUsage_MaxUsage, exit);
+    __Require(usage <= kHIDUsage_MaxUsage, exit);
     switch ( usagePage ) {
         case kHIDPage_GenericDesktop:
             switch ( usage ) {
@@ -2194,7 +2364,7 @@ bool IOHIDEventDriver::parseKeyboardElement(IOHIDElement * element)
             if (usage == kHIDUsage_KeyboardPower) {
                 OSDictionary * kbEnableEventProps   = NULL;
                 OSNumber * tmpNumber                = NULL;
-                UInt32 value                        = NULL;
+                UInt32 value                        = 0;
 
                 // To avoid problems with un-intentional clearing of the flag
                 // we require this report to be a feature report so that the current
@@ -2232,7 +2402,7 @@ bool IOHIDEventDriver::parseKeyboardElement(IOHIDElement * element)
             store = true;
             break;
         case kHIDPage_AppleVendorTopCase:
-            if (_keyboard.appleVendorSupported) {
+            if (_appleVendorSupported) {
                 switch (usage) {
                     case kHIDUsage_AV_TopCase_BrightnessDown:
                     case kHIDUsage_AV_TopCase_BrightnessUp:
@@ -2245,7 +2415,7 @@ bool IOHIDEventDriver::parseKeyboardElement(IOHIDElement * element)
             }
             break;
         case kHIDPage_AppleVendorKeyboard:
-            if (_keyboard.appleVendorSupported) {
+            if (_appleVendorSupported) {
                 switch (usage) {
                     case kHIDUsage_AppleVendorKeyboard_Spotlight:
                     case kHIDUsage_AppleVendorKeyboard_Dashboard:
@@ -2276,11 +2446,11 @@ bool IOHIDEventDriver::parseKeyboardElement(IOHIDElement * element)
                 OSNumber *      blessedUsagePage;
                 OSNumber *      blessedUsage;
 
-                require_action(blessedUsageDict, exit, HIDLogError("Error parsing a blessed usage pair dict!"));
+                __Require_Action(blessedUsageDict, exit, HIDServiceLogError("Error parsing a blessed usage pair dict!"));
 
                 blessedUsagePage = OSDynamicCast(OSNumber, blessedUsageDict->getObject(kIOHIDEventDriverBlessedUsagePageKey));
                 blessedUsage     = OSDynamicCast(OSNumber, blessedUsageDict->getObject(kIOHIDEventDriverBlessedUsageKey));
-                require_action(blessedUsagePage && blessedUsage, exit, HIDLogError("Error parsing blessed usage pairs!"));
+                __Require_Action(blessedUsagePage && blessedUsage, exit, HIDServiceLogError("Error parsing blessed usage pairs!"));
 
                 if (usagePage == blessedUsagePage->unsigned32BitValue() && usage == blessedUsage->unsigned32BitValue()) {
                     store = true;
@@ -2290,14 +2460,25 @@ bool IOHIDEventDriver::parseKeyboardElement(IOHIDElement * element)
             break;
     }
     
-    require(store, exit);
-    
+    __Require(store, exit);
+
     if ( !_keyboard.elements ) {
         _keyboard.elements = OSArray::withCapacity(4);
-        require(_keyboard.elements, exit);
+    }
+
+    if ( !_keyboardUsages ) {
+        _keyboardUsages = OSArray::withCapacity(4);
     }
 
     _keyboard.elements->setObject(element);
+
+    // Pack usagePage (upper 32 bits) and usage (lower 32 bits) into single 64-bit number
+    usagePairValue = IOHIDUsagePairCreate(usagePage, usage);
+    usagePairNum = OSNumber::withNumber(usagePairValue, 64);
+    if (usagePairNum) {
+        _keyboardUsages->setObject(usagePairNum);
+        OSSafeReleaseNULL(usagePairNum);
+    }
 
 exit:
     return store;
@@ -2327,6 +2508,8 @@ bool IOHIDEventDriver::parseVendorMessageElement(IOHIDElement * element)
 {
     IOHIDElement *          parent          = NULL;
     bool                    result          = false;
+    uint64_t                usagePairValue  = 0;
+    OSNumber *              usagePairNum    = NULL;
   
     parent = element->getParentElement();
   
@@ -2376,13 +2559,24 @@ bool IOHIDEventDriver::parseVendorMessageElement(IOHIDElement * element)
             }
             elements = _vendorMessage.childElements;
         }
-        require(elements, exit);
-        
+
+        if (!_vendorUsages) {
+            _vendorUsages = OSArray::withCapacity(1);
+        }
+
         elements->setObject(element);
+
+        // Pack usagePage (upper 32 bits) and usage (lower 32 bits) into single 64-bit number
+        usagePairValue = IOHIDUsagePairCreate(element->getUsagePage(), element->getUsage());
+        usagePairNum = OSNumber::withNumber(usagePairValue, 64);
+        if (usagePairNum) {
+            _vendorUsages->setObject(usagePairNum);
+            OSSafeReleaseNULL(usagePairNum);
+        }
 
         result = true;
     }
-exit:
+
     return result;
 }
 
@@ -2396,13 +2590,20 @@ bool IOHIDEventDriver::parseAccelElement(IOHIDElement * element)
     bool   store        = false;
     IOHIDElement * parent = element->getParentElement();
 
-    require(usage <= kHIDUsage_MaxUsage, exit);
+    __Require(usage <= kHIDUsage_MaxUsage, exit);
     switch (usagePage) {
         case kHIDPage_Sensor:
             switch (usage) {
                 case kHIDUsage_Snsr_Data_Motion_AccelerationAxisX:
                 case kHIDUsage_Snsr_Data_Motion_AccelerationAxisY:
                 case kHIDUsage_Snsr_Data_Motion_AccelerationAxisZ:
+                    store = true;
+                    break;
+            }
+            break;
+        case kHIDPage_AppleVendorSensor:
+            switch (usage) {
+                case kHIDUsage_AppleVendorSensor_TimeSyncTimestamp:
                     store = true;
                     break;
             }
@@ -2422,11 +2623,11 @@ bool IOHIDEventDriver::parseAccelElement(IOHIDElement * element)
             break;
     }
     
-    require(store, exit);
+    __Require(store, exit);
     
     if (!_accel.elements) {
-        _accel.elements = OSArray::withCapacity(6);
-        require(_accel.elements, exit);
+        _accel.elements = OSArray::withCapacity(7);
+        __Require(_accel.elements, exit);
     }
     
     _accel.elements->setObject(element);
@@ -2446,13 +2647,20 @@ bool IOHIDEventDriver::parseGyroElement(IOHIDElement * element)
     bool   store        = false;
     IOHIDElement * parent = element->getParentElement();
 
-    require(usage <= kHIDUsage_MaxUsage, exit);
+    __Require(usage <= kHIDUsage_MaxUsage, exit);
     switch (usagePage) {
         case kHIDPage_Sensor:
             switch (usage) {
                 case kHIDUsage_Snsr_Data_Motion_AngularVelocityXAxis:
                 case kHIDUsage_Snsr_Data_Motion_AngularVelocityYAxis:
                 case kHIDUsage_Snsr_Data_Motion_AngularVelocityZAxis:
+                    store = true;
+                    break;
+            }
+            break;
+        case kHIDPage_AppleVendorSensor:
+            switch (usage) {
+                case kHIDUsage_AppleVendorSensor_TimeSyncTimestamp:
                     store = true;
                     break;
             }
@@ -2472,11 +2680,11 @@ bool IOHIDEventDriver::parseGyroElement(IOHIDElement * element)
             break;
     }
     
-    require(store, exit);
+    __Require(store, exit);
     
     if (!_gyro.elements) {
-        _gyro.elements = OSArray::withCapacity(6);
-        require(_gyro.elements, exit);
+        _gyro.elements = OSArray::withCapacity(7);
+        __Require(_gyro.elements, exit);
     }
     
     _gyro.elements->setObject(element);
@@ -2495,7 +2703,7 @@ bool IOHIDEventDriver::parseCompassElement(IOHIDElement * element)
     bool   store        = false;
     IOHIDElement * parent = element->getParentElement();
 
-    require(usage <= kHIDUsage_MaxUsage, exit);
+    __Require(usage <= kHIDUsage_MaxUsage, exit);
     switch (usagePage) {
         case kHIDPage_Sensor:
             switch (usage) {
@@ -2521,11 +2729,11 @@ bool IOHIDEventDriver::parseCompassElement(IOHIDElement * element)
             break;
     }
     
-    require(store, exit);
+    __Require(store, exit);
     
     if (!_compass.elements) {
         _compass.elements = OSArray::withCapacity(6);
-        require(_compass.elements, exit);
+        __Require(_compass.elements, exit);
     }
     
     _compass.elements->setObject(element);
@@ -2543,7 +2751,7 @@ bool IOHIDEventDriver::parseTemperatureElement(IOHIDElement * element)
     UInt32 usage        = element->getUsage();
     bool   store        = false;
 
-    require(usage <= kHIDUsage_MaxUsage, exit);
+    __Require(usage <= kHIDUsage_MaxUsage, exit);
     switch (usagePage) {
         case kHIDPage_Sensor:
             switch (usage) {
@@ -2556,11 +2764,11 @@ bool IOHIDEventDriver::parseTemperatureElement(IOHIDElement * element)
             break;
     }
     
-    require(store, exit);
+    __Require(store, exit);
     
     if (!_temperature.elements) {
         _temperature.elements = OSArray::withCapacity(6);
-        require(_temperature.elements, exit);
+        __Require(_temperature.elements, exit);
     }
     
     _temperature.elements->setObject(element);
@@ -2578,9 +2786,9 @@ bool IOHIDEventDriver::parseSensorPropertyElement(IOHIDElement * element)
     UInt32 usage            = element->getUsage();
     IOHIDElement ** propertyElement = NULL;
 
-    require(element->getType() == kIOHIDElementTypeFeature, exit);
+    __Require(element->getType() == kIOHIDElementTypeFeature, exit);
 
-    require(usage <= kHIDUsage_MaxUsage, exit);
+    __Require(usage <= kHIDUsage_MaxUsage, exit);
     switch (usagePage) {
         case kHIDPage_Sensor:
             switch (usage) {
@@ -2604,7 +2812,7 @@ bool IOHIDEventDriver::parseSensorPropertyElement(IOHIDElement * element)
             break;
     }
     
-    require(propertyElement, exit);
+    __Require(propertyElement, exit);
     
     if (*propertyElement) {
         (*propertyElement)->release ();
@@ -2627,7 +2835,7 @@ bool IOHIDEventDriver::parseDeviceOrientationElement(IOHIDElement * element)
     UInt32 usage        = element->getUsage();
     OSArray ** store    = NULL;
 
-    require(usage <= kHIDUsage_MaxUsage, exit);
+    __Require(usage <= kHIDUsage_MaxUsage, exit);
     switch (usagePage) {
         case kHIDPage_AppleVendorMotion:
             switch (usage) {
@@ -2653,11 +2861,11 @@ bool IOHIDEventDriver::parseDeviceOrientationElement(IOHIDElement * element)
             break;
     }
     
-    require(store, exit);
+    __Require(store, exit);
     
     if (*store == NULL) {
         *store = OSArray::withCapacity(7);
-        require(*store, exit);
+        __Require(*store, exit);
     }
     
     (*store)->setObject(element);
@@ -2676,7 +2884,7 @@ bool IOHIDEventDriver::parseBiometricElement(IOHIDElement * element)
     UInt32 usage        = element->getUsage();
     bool   store        = false;
 
-    require(usage <= kHIDUsage_MaxUsage, exit);
+    __Require(usage <= kHIDUsage_MaxUsage, exit);
     switch (usagePage) {
         case kHIDPage_Sensor:
             switch (usage) {
@@ -2688,11 +2896,11 @@ bool IOHIDEventDriver::parseBiometricElement(IOHIDElement * element)
             break;
     }
     
-    require(store, exit);
+    __Require(store, exit);
     
     if (!_biometric.elements) {
         _biometric.elements = OSArray::withCapacity(4);
-        require(_biometric.elements, exit);
+        __Require(_biometric.elements, exit);
     }
     
     _biometric.elements->setObject(element);
@@ -2707,7 +2915,7 @@ bool IOHIDEventDriver::parsePhaseElement(IOHIDElement * element)
     UInt32 usage        = element->getUsage();
     bool   store        = false;
 
-    require(usage <= kHIDUsage_MaxUsage, exit);
+    __Require(usage <= kHIDUsage_MaxUsage, exit);
     switch (usagePage) {
         case kHIDPage_AppleVendorKeyboard:
             switch(usage) {
@@ -2740,11 +2948,11 @@ bool IOHIDEventDriver::parsePhaseElement(IOHIDElement * element)
             break;
     }
 
-    require(store, exit);
+    __Require(store, exit);
 
     if (!_phase.phaseElements) {
         _phase.phaseElements = OSArray::withCapacity(5);
-        require(_phase.phaseElements, exit);
+        __Require(_phase.phaseElements, exit);
     }
 
     _phase.phaseElements->setObject(element);
@@ -2758,7 +2966,7 @@ bool IOHIDEventDriver::parseProximityElement(IOHIDElement *element) {
     UInt32 usage        = element->getUsage();
     bool   store        = false;
 
-    require(usage <= kHIDUsage_MaxUsage, exit);
+    __Require(usage <= kHIDUsage_MaxUsage, exit);
     switch (usagePage) {
         case kHIDPage_Consumer:
             switch (usage) {
@@ -2773,15 +2981,61 @@ bool IOHIDEventDriver::parseProximityElement(IOHIDElement *element) {
             break;
     }
 
-    require(store, exit);
+    __Require(store, exit);
 
     if (!_proximity.elements) {
         _proximity.elements = OSArray::withCapacity(1);
-        require(_proximity.elements, exit);
+        __Require(_proximity.elements, exit);
     }
 
     _proximity.elements->setObject(element);
 
+exit:
+    return store;
+}
+
+
+//====================================================================================================
+// IOHIDEventDriver::parseHeartRateElement
+//====================================================================================================
+bool IOHIDEventDriver::parseHeartRateElement(IOHIDElement * element)
+{
+    UInt32 usagePage    = element->getUsagePage();
+    UInt32 usage        = element->getUsage();
+    bool   store        = false;
+
+    __Require(usage <= kHIDUsage_MaxUsage, exit);
+    switch (usagePage) {
+        case kHIDPage_Sensor:
+            switch (usage) {
+                case kHIDUsage_Snsr_Data_Biometric_HeartRate:
+                    store = true;
+                    break;
+            }
+            break;
+        case kHIDPage_AppleVendorSensor:
+            switch (usage) {
+                case kHIDUsage_AppleVendorSensor_MeasurementConfidence:
+                    calibrateJustifiedPreferredStateElement(element, 0);
+                case kHIDUsage_AppleVendorSensor_Property_Location_Watch:
+                case kHIDUsage_AppleVendorSensor_Property_Location_LeftHeadphone:
+                case kHIDUsage_AppleVendorSensor_Property_Location_RightHeadphone:
+                case kHIDUsage_AppleVendorSensor_MeasurementGeneration:
+                    store = true;
+                    break;
+            }
+            break;
+    }
+    
+    __Require(store, exit);
+    
+    if (!_heartrate.elements) {
+        _heartrate.elements = OSArray::withCapacity(6);
+        __Require(_heartrate.elements, exit);
+    }
+    
+    _heartrate.elements->setObject(element);
+    
 exit:
     return store;
 }
@@ -2798,16 +3052,16 @@ UInt32 IOHIDEventDriver::checkGameControllerElement(IOHIDElement * element)
     UInt32 usage    = element->getUsage();
     bool   preferred=false;
 
-    require(!element->conformsTo(kHIDPage_GenericDesktop, kHIDUsage_GD_Mouse), exit);
-    require(!element->conformsTo(kHIDPage_Digitizer), exit);
-    require(element->conformsTo(kHIDPage_GenericDesktop, kHIDUsage_GD_GamePad) ||
+    __Require(!element->conformsTo(kHIDPage_GenericDesktop, kHIDUsage_GD_Mouse), exit);
+    __Require(!element->conformsTo(kHIDPage_Digitizer), exit);
+    __Require(element->conformsTo(kHIDPage_GenericDesktop, kHIDUsage_GD_GamePad) ||
             element->conformsTo(kHIDPage_GenericDesktop, kHIDUsage_GD_Joystick), exit);
-    require((element->getFlags() & (kIOHIDElementFlagsNoPreferredMask|kIOHIDElementFlagsRelativeMask)) == 0, exit);
+    __Require((element->getFlags() & (kIOHIDElementFlagsNoPreferredMask|kIOHIDElementFlagsRelativeMask)) == 0, exit);
 
-    require(usage <= kHIDUsage_MaxUsage, exit);
+    __Require(usage <= kHIDUsage_MaxUsage, exit);
     switch (usagePage) {
         case kHIDPage_GenericDesktop:
-            require((element->getFlags() & kIOHIDElementFlagsVariableMask) != 0, exit);
+            __Require((element->getFlags() & kIOHIDElementFlagsVariableMask) != 0, exit);
             
             switch (usage) {
                 case kHIDUsage_GD_X:
@@ -2833,7 +3087,7 @@ UInt32 IOHIDEventDriver::checkGameControllerElement(IOHIDElement * element)
             break;
             
         case kHIDPage_Button:
-            require(usage >= 1 && usage <= 10, exit);
+            __Require(usage >= 1 && usage <= 14, exit);
             
             base = kHIDUsage_Button_1;
             offset = 0;
@@ -2854,7 +3108,7 @@ UInt32 IOHIDEventDriver::checkGameControllerElement(IOHIDElement * element)
     };
     
     if ( preferred )
-        calibrateCenteredPreferredStateElement(element, _preferredAxisRemovalPercentage);
+        calibrateCenteredPreferredStateElement(element, 0);
     else
         calibrateJustifiedPreferredStateElement(element, _preferredAxisRemovalPercentage);
     
@@ -2871,9 +3125,9 @@ UInt32 IOHIDEventDriver::checkMultiAxisElement(IOHIDElement * element)
 {
     UInt32 result = 0;
     
-    require((element->getFlags() & kIOHIDElementFlagsVariableMask) != 0, exit);
-    require(!element->conformsTo(kHIDPage_GenericDesktop, kHIDUsage_GD_Mouse), exit);
-    require(!element->conformsTo(kHIDPage_Digitizer), exit);
+    __Require((element->getFlags() & kIOHIDElementFlagsVariableMask) != 0, exit);
+    __Require(!element->conformsTo(kHIDPage_GenericDesktop, kHIDUsage_GD_Mouse), exit);
+    __Require(!element->conformsTo(kHIDPage_Digitizer), exit);
     
     if ( ((element->getFlags() & (kIOHIDElementFlagsNoPreferredMask|kIOHIDElementFlagsRelativeMask)) == 0) ||
          element->conformsTo(kHIDPage_GenericDesktop, kHIDUsage_GD_MultiAxisController) ||
@@ -2972,6 +3226,7 @@ void IOHIDEventDriver::handleInterruptReport (
     handleTemperatureReport (timeStamp, reportID);
     handleDeviceOrientationReport (timeStamp, reportID);
     handleProximityReport(timeStamp, reportID);
+    handleHeartRateReport(timeStamp, reportID);
 
     handleVendorMessageReport(timeStamp, report, reportID, kIOHandlePrimaryVendorMessageReport);
 
@@ -2988,12 +3243,12 @@ void IOHIDEventDriver::handleBootPointingReport(AbsoluteTime timeStamp, IOMemory
     SInt32          dX              = 0;
     SInt32          dY              = 0;
 
-    require((_bootSupport & kBootMouse) == kBootMouse, exit);
-    require(reportID==0, exit);
+    __Require((_bootSupport & kBootMouse) == kBootMouse, exit);
+    __Require(reportID==0, exit);
 
     // Get a pointer to the data in the descriptor.
     reportLength = report->getLength();
-    require(reportLength >= sizeof(_keyboard.bootMouseData), exit);
+    __Require(reportLength >= sizeof(_keyboard.bootMouseData), exit);
 
     report->readBytes( 0, (void *)_keyboard.bootMouseData, sizeof(_keyboard.bootMouseData) );
     
@@ -3021,9 +3276,9 @@ void IOHIDEventDriver::handleGameControllerReport(AbsoluteTime timeStamp, UInt32
     UInt32      index, count;
     
     
-    require_quiet(_gameController.capable, exit);
-    
-    require_quiet(_gameController.elements, exit);
+    __Require_Quiet(_gameController.capable, exit);
+    __Require_Quiet(_authenticatedDevice, exit);
+    __Require_Quiet(_gameController.elements, exit);
     
     for (index=0, count=_gameController.elements->getCount(); index<count; index++) {
         IOHIDElement *  element;
@@ -3109,6 +3364,24 @@ void IOHIDEventDriver::handleGameControllerReport(AbsoluteTime timeStamp, UInt32
                     case 10:
                         gcIntVal = &_gameController.thumbstick.right;
                         break;
+                    case 11:
+                        gcFixedVal = &_gameController.extra.l4;
+                        break;
+                    case 12:
+                        gcFixedVal = &_gameController.extra.r4;
+                        break;
+                    case 13:
+                        gcFixedVal = &_gameController.extra.m1;
+                        break;
+                    case 14:
+                        gcFixedVal = &_gameController.extra.m2;
+                        break;
+                    case 15:
+                        gcFixedVal = &_gameController.extra.m3;
+                        break;
+                    case 16:
+                        gcFixedVal = &_gameController.extra.m4;
+                        break;
 
                 }
                 break;
@@ -3125,14 +3398,52 @@ void IOHIDEventDriver::handleGameControllerReport(AbsoluteTime timeStamp, UInt32
     }
     
     // Don't dispatch an event if no controller elements have changed since the last dispatch.
-    require_quiet(handled, exit);
+    __Require_Quiet(handled, exit);
     
-    require_quiet(reportID == _gameController.sendingReportID, exit);
+    __Require_Quiet(reportID == _gameController.sendingReportID, exit);
     
     if ( _gameController.extended ) {
-        dispatchExtendedGameControllerEventWithThumbstickButtons(timeStamp, _gameController.dpad.up, _gameController.dpad.down, _gameController.dpad.left, _gameController.dpad.right, _gameController.face.x, _gameController.face.y, _gameController.face.a, _gameController.face.b, _gameController.shoulder.l1, _gameController.shoulder.r1, _gameController.shoulder.l2, _gameController.shoulder.r2, _gameController.joystick.x, _gameController.joystick.y, _gameController.joystick.z, _gameController.joystick.rz, _gameController.thumbstick.left, _gameController.thumbstick.right);
+        dispatchExtendedGameControllerEventWithOptionalBottomButtons(
+                timeStamp,
+                _gameController.dpad.up,
+                _gameController.dpad.down,
+                _gameController.dpad.left,
+                _gameController.dpad.right,
+                _gameController.face.x,
+                _gameController.face.y,
+                _gameController.face.a,
+                _gameController.face.b,
+                _gameController.shoulder.l1,
+                _gameController.shoulder.r1,
+                _gameController.shoulder.l2,
+                _gameController.shoulder.r2,
+                _gameController.joystick.x,
+                _gameController.joystick.y,
+                _gameController.joystick.z,
+                _gameController.joystick.rz,
+                _gameController.thumbstick.left,
+                _gameController.thumbstick.right,
+                _gameController.extra.l4,
+                _gameController.extra.r4,
+                _gameController.extra.m1,
+                _gameController.extra.m2,
+                _gameController.extra.m3,
+                _gameController.extra.m4,
+                0);
     } else {
-        dispatchStandardGameControllerEvent(timeStamp, _gameController.dpad.up, _gameController.dpad.down, _gameController.dpad.left, _gameController.dpad.right, _gameController.face.x, _gameController.face.y, _gameController.face.a, _gameController.face.b, _gameController.shoulder.l1, _gameController.shoulder.r1);
+        dispatchStandardGameControllerEvent(
+                timeStamp,
+                _gameController.dpad.up,
+                _gameController.dpad.down,
+                _gameController.dpad.left,
+                _gameController.dpad.right,
+                _gameController.face.x,
+                _gameController.face.y,
+                _gameController.face.a,
+                _gameController.face.b,
+                _gameController.shoulder.l1,
+                _gameController.shoulder.r1,
+                0);
     }
     
 exit:
@@ -3148,11 +3459,11 @@ void IOHIDEventDriver::handleMultiAxisPointerReport(AbsoluteTime timeStamp, UInt
     bool        handled     = false;
     UInt32      index, count;
     
-    require_quiet(!_multiAxis.disabled, exit);
+    __Require_Quiet(!_multiAxis.disabled, exit);
 
-    require_quiet(_multiAxis.capable, exit);
+    __Require_Quiet(_multiAxis.capable, exit);
 
-    require_quiet(_multiAxis.elements, exit);
+    __Require_Quiet(_multiAxis.elements, exit);
 
     for (index=0, count=_multiAxis.elements->getCount(); index<count; index++) {
         IOHIDElement *  element;
@@ -3194,9 +3505,9 @@ void IOHIDEventDriver::handleMultiAxisPointerReport(AbsoluteTime timeStamp, UInt
         }
     }
 
-    require_quiet(handled, exit);
+    __Require_Quiet(handled, exit);
     
-    require_quiet(reportID == _multiAxis.sendingReportID, exit);
+    __Require_Quiet(reportID == _multiAxis.sendingReportID, exit);
 
     dispatchMultiAxisPointerEvent(timeStamp, _multiAxis.buttonState, _multiAxis.axis[GET_AXIS_INDEX(kHIDUsage_GD_X)], _multiAxis.axis[GET_AXIS_INDEX(kHIDUsage_GD_Y)], _multiAxis.axis[GET_AXIS_INDEX(kHIDUsage_GD_Z)], _multiAxis.axis[GET_AXIS_INDEX(kHIDUsage_GD_Rx)], _multiAxis.axis[GET_AXIS_INDEX(kHIDUsage_GD_Ry)], _multiAxis.axis[GET_AXIS_INDEX(kHIDUsage_GD_Rz)], _multiAxis.options);
 exit:
@@ -3214,9 +3525,9 @@ void IOHIDEventDriver::handleRelativeReport(AbsoluteTime timeStamp, UInt32 repor
     UInt32      buttonState = 0;
     UInt32      index, count;
     
-    require_quiet(!_relative.disabled, exit);
+    __Require_Quiet(!_relative.disabled, exit);
     
-    require_quiet(_relative.elements, exit);
+    __Require_Quiet(_relative.elements, exit);
 
     for (index=0, count=_relative.elements->getCount(); index<count; index++) {
         IOHIDElement *  element;
@@ -3253,7 +3564,7 @@ void IOHIDEventDriver::handleRelativeReport(AbsoluteTime timeStamp, UInt32 repor
         }
     }
     
-    require_quiet(handled, exit);
+    __Require_Quiet(handled, exit);
     
     dispatchRelativePointerEvent(timeStamp, dX, dY, buttonState);
     
@@ -3268,7 +3579,7 @@ void IOHIDEventDriver::handleDigitizerReport(AbsoluteTime timeStamp, UInt32 repo
 {
     UInt32 index, count;
 
-    require_quiet(_digitizer.transducers, exit);
+    __Require_Quiet(_digitizer.transducers, exit);
   
     if (_digitizer.collectionDispatch) {
       
@@ -3301,7 +3612,7 @@ UInt32 IOHIDEventDriver::getButtonStateFromElements(OSArray * elements) {
     UInt32                  elementIndex    = 0;
     UInt32                  elementCount    = 0;
     
-    require_quiet(elements, exit);
+    __Require_Quiet(elements, exit);
   
     for (elementIndex=0, elementCount=elements->getCount(); elementIndex<elementCount; elementIndex++) {
         IOHIDElement *  element;
@@ -3349,11 +3660,18 @@ void IOHIDEventDriver::handleDigitizerCollectionReport(AbsoluteTime timeStamp, U
     IOFixed touchY      = 0;
     IOFixed inRangeX    = 0;
     IOFixed inRangeY    = 0;
+    IOFixed noiseMetric = 0;
     UInt32  touchCount  = 0;
     UInt32  inRangeCount= 0;
+    uint32_t orientationType = kIOHIDDigitizerOrientationTypeTilt; //default orientation type
     IOHIDEvent *scanTimeEvent = NULL;
     OSData *scanTimeValue = NULL;
   
+    if (_digitizer.noiseMetric && _digitizer.noiseMetric->getReportID()==reportID) {
+        noiseMetric = _digitizer.noiseMetric->getScaledFixedValue(kIOHIDValueScaleTypePhysical);
+        orientationType = kIOHIDDigitizerOrientationTypeQuality;
+    }
+    
     if (_digitizer.touchCancelElement && _digitizer.touchCancelElement->getReportID()==reportID) {
         AbsoluteTime elementTimeStamp =  _digitizer.touchCancelElement->getTimeStamp();
         if (CMP_ABSOLUTETIME(&timeStamp, &elementTimeStamp)==0) {
@@ -3362,7 +3680,12 @@ void IOHIDEventDriver::handleDigitizerCollectionReport(AbsoluteTime timeStamp, U
         }
     }
 
-    require_quiet(_digitizer.transducers, exit);
+    __Require_Quiet(_digitizer.transducers, exit);
+
+    if (!_digitizer.transducerStates) {
+        _digitizer.transducerStates = OSArray::withCapacity(4);
+        __Require(_digitizer.transducerStates, exit);
+    }
     
     buttons |= getButtonStateFromElements(_digitizer.buttons);
     
@@ -3378,7 +3701,7 @@ void IOHIDEventDriver::handleDigitizerCollectionReport(AbsoluteTime timeStamp, U
         if (event) {
             if (collectionEvent == NULL) {
                 collectionEvent = IOHIDEvent::digitizerEvent(timeStamp, 0, kIOHIDDigitizerTransducerTypeFinger, false, 0, 0, 0, 0, 0, 0, 0, 0);
-                require_action_quiet(collectionEvent, exit, OSSafeReleaseNULL(event));
+                __Require_Action_Quiet(collectionEvent, exit, OSSafeReleaseNULL(event));
                 collectionEvent->setIntegerValue(kIOHIDEventFieldDigitizerCollection, TRUE);
             }
             bool eventTouch = event->getIntegerValue(kIOHIDEventFieldDigitizerTouch) ? true : false;
@@ -3440,6 +3763,14 @@ void IOHIDEventDriver::handleDigitizerCollectionReport(AbsoluteTime timeStamp, U
         collectionEvent->setIntegerValue(kIOHIDEventFieldDigitizerEventMask, mask);
         collectionEvent->setIntegerValue(kIOHIDEventFieldDigitizerTouch, touch);
         collectionEvent->setIntegerValue(kIOHIDEventFieldDigitizerButtonMask, buttons);
+        
+        //IOHIDEvent::digitizerEvent sets quality as orientation type if given
+        //kIOHIDDigitizerTransducerTypeFinger, therefore the purpose of orientationType
+        //is solely to track categories of values being set within handleDigitizerCollectionReport
+        if(orientationType == kIOHIDDigitizerOrientationTypeQuality) {
+            collectionEvent->setFixedValue(kIOHIDEventFieldDigitizerIrregularity, noiseMetric);
+        }
+    
         if (finger > 1) {
             collectionEvent->getIntegerValue(kIOHIDDigitizerTransducerTypeHand);
         }
@@ -3473,7 +3804,7 @@ IOHIDEvent* IOHIDEventDriver::handleDigitizerTransducerReport(DigitizerTransduce
     bool                    inRange         = true;
     bool                    valid           = true;
   
-    require_quiet(transducer->elements, exit);
+    __Require_Quiet(transducer->elements, exit);
 
     for (elementIndex=0, elementCount=transducer->elements->getCount(); elementIndex<elementCount; elementIndex++) {
         IOHIDElement *  element;
@@ -3576,9 +3907,9 @@ IOHIDEvent* IOHIDEventDriver::handleDigitizerTransducerReport(DigitizerTransduce
         }        
     }
     
-    require(handled, exit);
+    __Require(handled, exit);
     
-    require(valid, exit);
+    __Require(valid, exit);
 
     dispatchDigitizerEventWithTiltOrientation(timeStamp, transducerID, transducer->type, inRange, buttonState, X, Y, Z, tipPressure, barrelPressure, twist, tiltX, tiltY, invert ? IOHIDEventService::kDigitizerInvert : 0);
 
@@ -3594,31 +3925,62 @@ exit:
 IOHIDEvent* IOHIDEventDriver::createDigitizerTransducerEventForReport(DigitizerTransducer * transducer, AbsoluteTime timeStamp, UInt32 reportID)
 {
     bool                    handled         = false;
-    UInt32                  elementIndex    = 0;
-    UInt32                  elementCount    = 0;
+    UInt32                  index           = 0;
     UInt32                  buttonState     = 0;
     UInt32                  transducerID    = reportID;
+    bool                    hasTransducerID = false;
+    UInt32                  transducerIndex = _digitizer.transducers->getNextIndexOfObject(transducer, 0);
     IOFixed                 X               = 0;
+    IOFixed                 xPhysicalMax    = 0;
+    IOFixed                 xLogicalMax     = 0;
     IOFixed                 Y               = 0;
+    IOFixed                 yPhysicalMax    = 0;
+    IOFixed                 yLogicalMax     = 0;
     IOFixed                 Z               = 0;
     IOFixed                 tipPressure     = 0;
     IOFixed                 barrelPressure  = 0;
     IOFixed                 twist           = 0;
+    IOFixed                 width           = 0;
+    IOFixed                 height          = 0;
+    IOFixed                 heightPhysicalMax = 0;
+    IOFixed                 heightLogicalMax = 0;
+    IOFixed                 signalSum       = 0;
     bool                    inRange         = true;
     bool                    hasInRangeUsage = false;
     bool                    valid           = true;
     UInt32                  eventMask       = 0;
     UInt32                  eventOptions    = 0;
-    UInt32                  touch           = 0;
-    UInt32                  unTouch         = 0;
+    UInt32                  orientationType = kIOHIDDigitizerOrientationTypeTilt; //default orientation type
+    bool                    touch           = false;
+    bool                    unTouch         = false;
     IOHIDEvent              *event          = NULL;
     bool                    isFinger        = false;
+    TransducerState       * state           = NULL;
+    TransducerState       * backup          = NULL;
     IOHIDDigitizerTransducerType transducerType = transducer->type;
+    IOHIDEvent            * unfilteredXEvent = NULL;
+    OSData                * unfilteredXValue = NULL;
+    IOHIDEvent            * unfilteredYEvent = NULL;
+    OSData                * unfilteredYValue = NULL;
+    bool                    inDigitizerCollection = false;
   
-    require_quiet(transducer->elements, exit);
+    __Require_Quiet(transducer->elements, exit);
   
+    for (index = 0; index < transducer->elements->getCount(); index++) {
+        IOHIDElement *  element;
+        
+        element = OSDynamicCast(IOHIDElement, transducer->elements->getObject(index));
+        if ( !element )
+            continue;
+        
+        if (element->getReportID()==reportID) {
+            inDigitizerCollection = true;
+        }
+    }
     
-    for (elementIndex=0, elementCount=transducer->elements->getCount(); elementIndex<elementCount; elementIndex++) {
+    __Require_Action(inDigitizerCollection, exit, HIDServiceLog("createDigitizerTransducerEventForReport generates null event: dispatched input report not present in digitizer collection"));
+    
+    for (index = 0; index < transducer->elements->getCount(); index++) {
         IOHIDElement *  element;
         AbsoluteTime    elementTimeStamp;
         bool            elementIsCurrent;
@@ -3626,7 +3988,7 @@ IOHIDEvent* IOHIDEventDriver::createDigitizerTransducerEventForReport(DigitizerT
         UInt32          usage;
         UInt32          value;
         
-        element = OSDynamicCast(IOHIDElement, transducer->elements->getObject(elementIndex));
+        element = OSDynamicCast(IOHIDElement, transducer->elements->getObject(index));
         if ( !element )
             continue;
         
@@ -3642,10 +4004,14 @@ IOHIDEvent* IOHIDEventDriver::createDigitizerTransducerEventForReport(DigitizerT
                 switch ( usage ) {
                     case kHIDUsage_GD_X:
                         X = element->getScaledFixedValue(kIOHIDValueScaleTypeCalibrated);
+                        xPhysicalMax = CAST_INTEGER_TO_FIXED(element->getPhysicalMax());
+                        xLogicalMax = CAST_INTEGER_TO_FIXED(element->getLogicalMax());
                         handled    |= elementIsCurrent;
                         break;
                     case kHIDUsage_GD_Y:
                         Y = element->getScaledFixedValue(kIOHIDValueScaleTypeCalibrated);
+                        yPhysicalMax = CAST_INTEGER_TO_FIXED(element->getPhysicalMax());
+                        yLogicalMax = CAST_INTEGER_TO_FIXED(element->getLogicalMax());
                         handled    |= elementIsCurrent;
                         break;
                     case kHIDUsage_GD_Z:
@@ -3663,8 +4029,10 @@ IOHIDEvent* IOHIDEventDriver::createDigitizerTransducerEventForReport(DigitizerT
                 switch ( usage ) {
                     case kHIDUsage_Dig_TransducerIndex:
                     case kHIDUsage_Dig_ContactIdentifier:
-                        transducerID = value;
-                        handled    |= elementIsCurrent;
+                        transducerID     = value;
+                        transducerIndex  = transducerID;
+                        hasTransducerID  = true;
+                        handled         |= elementIsCurrent;
                         break;
                     case kHIDUsage_Dig_Untouch:
                         unTouch = value!=0;
@@ -3675,7 +4043,7 @@ IOHIDEvent* IOHIDEventDriver::createDigitizerTransducerEventForReport(DigitizerT
                     case kHIDUsage_Dig_Touch:
                     case kHIDUsage_Dig_TipSwitch:
                         touch = value!=0;
-                        handled    |= (elementIsCurrent | (touch != 0));
+                        handled    |= (elementIsCurrent | touch);
                         // If it's touched we should dispatch it irrespective of any position change
                         break;
                     case kHIDUsage_Dig_BarrelSwitch:
@@ -3725,21 +4093,82 @@ IOHIDEvent* IOHIDEventDriver::createDigitizerTransducerEventForReport(DigitizerT
                             isFinger = true;
                         }
                         break;
+                    case kHIDUsage_Dig_Width:
+                        width = element->getScaledFixedValue(kIOHIDValueScaleTypePhysical);
+                        orientationType = kIOHIDDigitizerOrientationTypeQuality;
+                        handled |= elementIsCurrent;
+                        break;
+                    case kHIDUsage_Dig_Height:
+                        height = element->getScaledFixedValue(kIOHIDValueScaleTypePhysical);
+                        heightPhysicalMax = CAST_INTEGER_TO_FIXED(element->getPhysicalMax());
+                        heightLogicalMax = CAST_INTEGER_TO_FIXED(element->getLogicalMax());
+                        orientationType = kIOHIDDigitizerOrientationTypeQuality;
+                        handled |= elementIsCurrent;
+                        break;
                     default:
                         break;
                 }
                 break;
-        }        
+            case kHIDPage_AppleVendorMultitouch:
+                switch(usage) {
+                    case kHIDUsage_AppleVendorMultitouch_SignalSum:
+                        signalSum = element->getScaledFixedValue(kIOHIDValueScaleTypePhysical);
+                        orientationType = kIOHIDDigitizerOrientationTypeQuality;
+                        handled    |= elementIsCurrent;
+                        break;
+                    case kHIDUsage_AppleVendorMultitouch_UnfilteredX:
+                        unfilteredXValue = element->getDataValue(0);
+                        handled    |= elementIsCurrent;
+                        break;
+                    case kHIDUsage_AppleVendorMultitouch_UnfilteredY:
+                        unfilteredYValue = element->getDataValue(0);
+                        handled    |= elementIsCurrent;
+                        break;
+                }
+                break;
+        }
     }
     
-    require(handled, exit);
+    __Require(handled, exit);
     
     // If device has explicitly specified inRange , we shouldn't override it
-    if (hasInRangeUsage == false && (unTouch || touch == 0)) {
+    if (hasInRangeUsage == false && (unTouch || !touch)) {
         inRange = false;
     }
       
-    require(valid, exit);
+    __Require(valid, exit);
+
+    for (index = 0; index < _digitizer.transducerStates->getCount(); index++) {
+        state = OSDynamicCast(TransducerState, _digitizer.transducerStates->getObject(index));
+        if (state) {
+            // transducerStates consists of two disjoint sets in the same array, transducers with IDs and those without
+            if (state->indexedByElement == hasTransducerID && state->index == transducerIndex) {
+                break;
+            } else {
+                if (!state->touch) {
+                    backup = state;
+                }
+                state = NULL;
+            }
+        }
+    }
+
+    if (!state) {
+        // Limit the total number of transducer states to avoid potential abuse, use an untouched backup if available
+        if (backup) {
+            state = backup;
+            state->index = transducerIndex;
+            state->indexedByElement = hasTransducerID;
+            state->inRange = false;
+            state->X = state->Y = state->Z = 0;
+        } else if (_digitizer.transducerStates->getCount() < _digitizer.transducers->getCount()) {
+            state = TransducerState::newState(hasTransducerID, transducerIndex);
+            _digitizer.transducerStates->setObject(state);
+            state->release();
+        }
+    }
+
+    __Require_Action(state, exit, HIDServiceLogError("TransducerState overload"));
     
     // Should modify transducer type based on finger confidence if original
     // transducer type is finger or hand
@@ -3754,27 +4183,27 @@ IOHIDEvent* IOHIDEventDriver::createDigitizerTransducerEventForReport(DigitizerT
     }
     
     event = IOHIDEvent::digitizerEvent(timeStamp, transducerID, transducerType, inRange, buttonState, X, Y, Z, tipPressure, barrelPressure, twist, eventOptions);
-    require(event, exit);
+    __Require(event, exit);
 
     event->setIntegerValue(kIOHIDEventFieldDigitizerTouch, touch);
 
-    if (touch != transducer->touch) {
+    if (touch != state->touch) {
         eventMask |= kIOHIDDigitizerEventTouch;
     }
   
     // If both touch and untouch usage are set for event then we should mark it
     // as cancelled event
-    if (touch & unTouch & 1) {
+    if (touch && unTouch) {
         eventMask |= kIOHIDDigitizerEventCancel;
     }
     
     // For untouch position would be last touch position
     // so this shouldn't provide us with any  new info
-    if (inRange && ((transducer->X != X) || (transducer->Y != Y) || (transducer->Z != Z))) {
+    if (inRange && ((state->X != X) || (state->Y != Y) || (state->Z != Z))) {
         eventMask |= kIOHIDDigitizerEventPosition;
     }
 
-    if (inRange != transducer->inRange)  {
+    if (inRange != state->inRange)  {
         eventMask |= kIOHIDDigitizerEventRange;
     }
     
@@ -3783,24 +4212,53 @@ IOHIDEvent* IOHIDEventDriver::createDigitizerTransducerEventForReport(DigitizerT
     // If we get multiple untouch event we should discard it
     // reporting out of range , multiple untouch event can confuse
     // ui layer application
-    if (transducer->touch == touch && touch == 0 && inRange == false && event) {
-        event->release();
-        event = NULL;
+    if (state->touch == touch && !touch && !inRange) {
+        OSSafeReleaseNULL(event);
+    } else {
+        // Set remaining event fields
+        if(orientationType == kIOHIDDigitizerOrientationTypeQuality && xPhysicalMax && yPhysicalMax && xLogicalMax && yLogicalMax && heightPhysicalMax && heightLogicalMax) {
+            //Divide by 2 to convert to radius; perform normalization to height of the display
+            IOFixed digitizerHeightPhysicalMax = xPhysicalMax > yPhysicalMax ? xPhysicalMax : yPhysicalMax;
+            IOFixed digitizerHeightLogicalMax = xPhysicalMax > yPhysicalMax ? xLogicalMax : yLogicalMax;
+            IOFixed accuracy = IOFixedDivide(IOFixedDivide(heightPhysicalMax, heightLogicalMax), digitizerHeightLogicalMax);
+            IOFixed minorRadius = IOFixedDivide(IOFixedDivide(width, CAST_INTEGER_TO_FIXED(2)), digitizerHeightPhysicalMax);
+            IOFixed majorRadius = IOFixedDivide(IOFixedDivide(height, CAST_INTEGER_TO_FIXED(2)), digitizerHeightPhysicalMax);
+            event->setFixedValue(kIOHIDEventFieldDigitizerMajorRadius, majorRadius);
+            event->setFixedValue(kIOHIDEventFieldDigitizerMinorRadius, minorRadius);
+            event->setFixedValue(kIOHIDEventFieldDigitizerQualityRadiiAccuracy, accuracy);
+            if(_appleVendorSupported) {
+                event->setFixedValue(kIOHIDEventFieldDigitizerQuality, signalSum);
+            }
+        }
+                
+        if(_appleVendorSupported) {
+            if (unfilteredXValue && unfilteredXValue->getLength()) {
+                unfilteredXEvent =  IOHIDEvent::vendorDefinedEvent( timeStamp, kHIDPage_AppleVendorMultitouch, kHIDUsage_AppleVendorMultitouch_UnfilteredX, 0, (uint8_t *)unfilteredXValue->getBytesNoCopy(), unfilteredXValue->getLength());
+                if (unfilteredXEvent) {
+                    event->appendChild(unfilteredXEvent);
+                    unfilteredXEvent->release();
+                }
+            }
+            if (unfilteredYValue && unfilteredYValue->getLength()) {
+                unfilteredYEvent =  IOHIDEvent::vendorDefinedEvent( timeStamp, kHIDPage_AppleVendorMultitouch, kHIDUsage_AppleVendorMultitouch_UnfilteredY, 0, (uint8_t *)unfilteredYValue->getBytesNoCopy(), unfilteredYValue->getLength());
+                if (unfilteredYEvent) {
+                    event->appendChild(unfilteredYEvent);
+                    unfilteredYEvent->release();
+                }
+            }
+        }
     }
     
     if (inRange) {
-        transducer->X = X;
-        transducer->Y = Y;
+        state->X = X;
+        state->Y = Y;
     }
 
-    transducer->touch = touch;
-    transducer->inRange = inRange;
-
-    return event;
+    state->touch = touch;
+    state->inRange = inRange;
 
 exit:
-
-    return NULL;
+    return event;
 }
 
 //====================================================================================================
@@ -3813,7 +4271,7 @@ void IOHIDEventDriver::handleScrollReport(AbsoluteTime timeStamp, UInt32 reportI
 
     UInt32      index, count;
     
-    require_quiet(_scroll.elements, exit);
+    __Require_Quiet(_scroll.elements, exit);
 
     for (index=0, count=_scroll.elements->getCount(); index<count; index++) {
         IOHIDElement *  element;
@@ -3862,7 +4320,7 @@ void IOHIDEventDriver::handleScrollReport(AbsoluteTime timeStamp, UInt32 reportI
         }
     }
     
-    require(scrollVert || scrollHoriz, exit);
+    __Require(scrollVert || scrollHoriz, exit);
   
     dispatchScrollWheelEventWithFixed(timeStamp, scrollVert, scrollHoriz, 0);
     
@@ -3887,7 +4345,7 @@ void IOHIDEventDriver::handleKeboardReport(AbsoluteTime timeStamp, UInt32 report
     UInt32          preValue;
     IOHIDElement *  element;
 
-    require_quiet(_keyboard.elements, exit);
+    __Require_Quiet(_keyboard.elements, exit);
 
     if (_phase.longPress) {
         elementTimeStamp = _phase.longPress->getTimeStamp();
@@ -3973,7 +4431,7 @@ IOHIDEvent * IOHIDEventDriver::handleUnicodeGestureCandidateReport(EventElementC
 void IOHIDEventDriver::handleVendorMessageReport(AbsoluteTime timeStamp,  IOMemoryDescriptor * report __unused, UInt32 reportID, int phase) {
     
     if (phase == kIOHandleChildVendorMessageReport) {
-        require_quiet (_vendorMessage.childElements,  exit);
+        __Require_Quiet(_vendorMessage.childElements,  exit);
         //Prepare events and defer to be dispatched as child events
         for (unsigned int index = 0; index < _vendorMessage.childElements->getCount(); index++) {
             if (!_vendorMessage.pendingEvents){
@@ -4056,7 +4514,7 @@ void IOHIDEventDriver::handleBiometricReport(AbsoluteTime timeStamp, UInt32 repo
     UInt32                      index, count;
     IOHIDBiometricEventType     eventType;
     
-    require_quiet(_biometric.elements, exit);
+    __Require_Quiet(_biometric.elements, exit);
     
     for (index = 0, count = _biometric.elements->getCount(); index < count; index++) {
         IOHIDElement *  element;
@@ -4130,7 +4588,7 @@ void IOHIDEventDriver::handleAccelReport(AbsoluteTime timeStamp, UInt32 reportID
     UInt32          index;
     UInt32          count;
 
-    require_quiet(_accel.elements, exit);
+    __Require_Quiet(_accel.elements, exit);
     
     for (index = 0, count = _accel.elements->getCount(); index < count; index++) {
         
@@ -4216,7 +4674,7 @@ void IOHIDEventDriver::handleGyroReport(AbsoluteTime timeStamp, UInt32 reportID)
     UInt32          index;
     UInt32          count;
     
-    require_quiet(_gyro.elements, exit);
+    __Require_Quiet(_gyro.elements, exit);
     
     for (index = 0, count = _gyro.elements->getCount(); index < count; index++) {
         
@@ -4300,7 +4758,7 @@ void IOHIDEventDriver::handleCompassReport(AbsoluteTime timeStamp, UInt32 report
     UInt32          index;
     UInt32          count;
     
-    require_quiet(_compass.elements, exit);
+    __Require_Quiet(_compass.elements, exit);
     
     for (index = 0, count = _compass.elements->getCount(); index < count; index++) {
         
@@ -4379,7 +4837,7 @@ void IOHIDEventDriver::handleTemperatureReport(AbsoluteTime timeStamp, UInt32 re
     UInt32          count;
     bool            valid = false;
     
-    require_quiet(_temperature.elements, exit);
+    __Require_Quiet(_temperature.elements, exit);
     //@todo array does not make sence here unless event carry identification of temperature source
     for (index = 0, count = _temperature.elements->getCount(); index < count; index++) {
         
@@ -4419,7 +4877,7 @@ void IOHIDEventDriver::handleTemperatureReport(AbsoluteTime timeStamp, UInt32 re
     }
     
     if (valid) {
-        IOHIDEvent * event = IOHIDEvent::temperatureEvent(timeStamp, temperature, 0);
+        IOHIDEvent * event = IOHIDEvent::temperatureEvent(timeStamp, temperature);
         if (event) {
             dispatchEvent(event);
             event->release();
@@ -4442,7 +4900,7 @@ void IOHIDEventDriver::handleDeviceOrientationReport(AbsoluteTime timeStamp, UIn
     IOFixed     tiltY = 0;
     IOFixed     tiltZ = 0;
     
-    require_quiet(_orientation.cmElements, tilt);
+    __Require_Quiet(_orientation.cmElements, tilt);
     
     for (index = 0, count = _orientation.cmElements->getCount(); index < count; index++) {
         IOHIDElement *  element;
@@ -4481,7 +4939,7 @@ void IOHIDEventDriver::handleDeviceOrientationReport(AbsoluteTime timeStamp, UIn
     
 tilt:
 
-    require_quiet(_orientation.tiltElements, exit);
+    __Require_Quiet(_orientation.tiltElements, exit);
     
     for (index = 0, count = _orientation.tiltElements->getCount(); index < count; index++) {
         IOHIDElement *  element;
@@ -4541,7 +4999,7 @@ void IOHIDEventDriver::handlePhaseReport(AbsoluteTime timeStamp, UInt32 reportID
     UInt32 index;
     UInt32 count;
 
-    require_quiet(_phase.phaseElements, exit);
+    __Require_Quiet(_phase.phaseElements, exit);
     
     _phase.prevPhaseFlags = _phase.phaseFlags;
     
@@ -4577,7 +5035,7 @@ void IOHIDEventDriver::handleProximityReport(AbsoluteTime timeStamp, UInt32 repo
 {
     UInt32 index;
     UInt32 count;
-    require_quiet(_proximity.elements, exit);
+    __Require_Quiet(_proximity.elements, exit);
 
     for (index = 0, count = _proximity.elements->getCount(); index < count; ++index) {
         IOHIDElement *element = OSDynamicCast(IOHIDElement, _proximity.elements->getObject(index));
@@ -4635,12 +5093,12 @@ IOReturn IOHIDEventDriver::setElementValue (
     IOHIDElement *element = NULL;
     uint32_t count, index;
 
-    require(usagePage == kHIDPage_LEDs , exit);
+    __Require(usagePage == kHIDPage_LEDs , exit);
     
-    require(_led.elements, exit);
+    __Require(_led.elements, exit);
     
     count = _led.elements->getCount();
-    require(count, exit);
+    __Require(count, exit);
     
     for (index=0; index<count; index++) {
         IOHIDElement * temp = OSDynamicCast(IOHIDElement, _led.elements->getObject(index));
@@ -4655,7 +5113,7 @@ IOReturn IOHIDEventDriver::setElementValue (
         break;
     }
     
-    require(element, exit);
+    __Require(element, exit);
     element->setValue(value, kIOHIDValueOptionsUpdateElementValues);
     return kIOReturnSuccess;
 exit:
@@ -4672,12 +5130,12 @@ UInt32 IOHIDEventDriver::getElementValue (
     IOHIDElement *element = NULL;
     uint32_t count, index;
     
-    require(usagePage == kHIDPage_LEDs , exit);
+    __Require(usagePage == kHIDPage_LEDs , exit);
     
-    require(_led.elements, exit);
+    __Require(_led.elements, exit);
     
     count = _led.elements->getCount();
-    require(count, exit);
+    __Require(count, exit);
     
     for (index=0; index<count; index++) {
         IOHIDElement * temp = OSDynamicCast(IOHIDElement, _led.elements->getObject(index));
@@ -4706,7 +5164,7 @@ bool   IOHIDEventDriver::serializeDebugState(void * ref __unused, OSSerialize * 
     OSNumber      *num;
     OSDictionary  *debugDict = OSDictionary::withCapacity(4);
   
-    require(debugDict, exit);
+    __Require(debugDict, exit);
   
     if (_lastReportTime) {
         currentTime =  mach_continuous_time();
@@ -4727,6 +5185,95 @@ exit:
     return result;
 }
 
+void IOHIDEventDriver::handleHeartRateReport(AbsoluteTime timeStamp, UInt32 reportID)
+{
+    IOHIDDouble confidence = 1.0;
+    UInt32 heartrate = 0;
+    UInt32 index;
+    UInt32 count;
+    UInt32 generation = 0;
+
+    IOHIDHeartRateSensorLocation location = kIOHIDHeartRateSensorLocationUnknown;
+    
+    bool valid = false;
+    __Require_Quiet(_heartrate.elements, exit);
+    
+    for (index = 0, count = _heartrate.elements->getCount(); index < count; index++) {
+        
+        IOHIDElement *  element;
+        AbsoluteTime    elementTimeStamp;
+        UInt32          usagePage;
+        UInt32          usage;
+        UInt32          value;
+       
+        element = OSDynamicCast(IOHIDElement, _heartrate.elements->getObject(index));
+        
+        if (element->getReportID() != reportID) {
+            continue;
+        }
+
+        valid = true;
+        
+        elementTimeStamp = element->getTimeStamp();
+        usagePage   = element->getUsagePage();
+        usage       = element->getUsage();
+        value       = element->getValue();
+        
+        switch (usagePage) {
+            case kHIDPage_Sensor:
+                switch (usage) {
+                    case kHIDUsage_Snsr_Data_Biometric_HeartRate:
+                        heartrate = value;
+                        break;
+                    default:
+                        break;
+                }
+                break;
+            case kHIDPage_AppleVendorSensor:
+                switch (usage) {
+                    case kHIDUsage_AppleVendorSensor_MeasurementConfidence:
+                        confidence = CAST_FIXED_TO_DOUBLE(element->getScaledFixedValue(kIOHIDValueScaleTypeCalibrated));
+                        break;
+                    case kHIDUsage_AppleVendorSensor_Property_Location_LeftHeadphone:
+                        if (value) {
+                            location = kIOHIDHeartRateSensorLocationLeftHeadphone;
+                        }
+                        break;
+                    case kHIDUsage_AppleVendorSensor_Property_Location_RightHeadphone:
+                        if (value) {
+                            location = kIOHIDHeartRateSensorLocationRightHeadphone;
+                        }
+                        break;
+                    case kHIDUsage_AppleVendorSensor_Property_Location_Watch:
+                        if (value) {
+                            location = kIOHIDHeartRateSensorLocationWatch;
+                        }
+                        break;
+                    case kHIDUsage_AppleVendorSensor_MeasurementGeneration:
+                        generation = value;
+                        break;
+                    default:
+                        break;
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    if (valid) {
+        IOHIDEvent * event = IOHIDEvent::heartRateEvent(timeStamp, heartrate, 0);
+        if (event) {
+            event->setIntegerValue(kIOHIDEventFieldHeartRateLocation, location);
+            event->setIntegerValue(kIOHIDEventFieldHeartRateGenerationCount, generation);
+            event->setDoubleValue(kIOHIDEventFieldHeartRateConfidence, confidence, 0);
+            dispatchEvent(event);
+            event->release();
+        }
+    }
+exit:
+    return;
+}
 
 OSMetaClassDefineReservedUnused(IOHIDEventDriver,  0);
 OSMetaClassDefineReservedUnused(IOHIDEventDriver,  1);

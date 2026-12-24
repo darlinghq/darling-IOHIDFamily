@@ -37,14 +37,15 @@
 #include "IOHIDFamilyTrace.h"
 #include "ev_private.h"
 #include "IOHIDDebug.h"
+#include <libkern/c++/OSValueObject.h>
 
 //************************************************************************
 // KeyboardReserved
 //
 // RY: The following was added because the IOHIKeyboard class doesn't have
 // a reserved field defined.  Essentially what this does is create a
-// static dictionary that stores OSData objects for each keyboard.  These
-// OSData objects will be added and removed as each keyboard enters and
+// static dictionary that stores OSValueObjects for each keyboard.  These
+// OSValueObjects will be added and removed as each keyboard enters and
 // leaves the system.
 
 struct KeyboardReserved
@@ -58,6 +59,8 @@ struct KeyboardReserved
     IOService *		openClient;
     //IOHIDKeyboardDevice *	keyboardNub;
 };
+
+OSDefineValueObjectForDependentType(KeyboardReserved);
 
 static OSArray  *gKeyboardReservedArray = OSArray::withCapacity(4);
 IOLock          *gKeyboardReservedArrayLock = IOLockAlloc();
@@ -77,7 +80,7 @@ static KeyboardReserved * GetKeyboardReservedStructEventForService(IOHIKeyboard 
                     obj->retain();
                     IOLockUnlock(gKeyboardReservedArrayLock);
                     
-                    OSData * data = OSDynamicCast(OSData, obj);
+                    OSValueObject<KeyboardReserved> * data = OSDynamicCast(OSValueObject<KeyboardReserved>, obj);
                     if (data) {
                         retVal = (KeyboardReserved *)data->getBytesNoCopy();
                         if (retVal && (retVal->service == service)) {
@@ -108,14 +111,14 @@ static KeyboardReserved * GetKeyboardReservedStructEventForService(IOHIKeyboard 
 static void AppendNewKeyboardReservedStructForService(IOHIKeyboard *service)
 {
     KeyboardReserved 	temp;
-    OSData 		* data		= 0;
+    OSValueObject<KeyboardReserved> * data = 0;
     
     if (gKeyboardReservedArray)
     {
         bzero(&temp, sizeof(KeyboardReserved));
         temp.repeatMode = true;
         temp.service = service;
-        data = OSData::withBytes(&temp, sizeof(KeyboardReserved));
+        data = OSValueObject<KeyboardReserved>::withValue(temp);
         IOLockLock(gKeyboardReservedArrayLock);
         gKeyboardReservedArray->setObject(data);
         IOLockUnlock(gKeyboardReservedArrayLock);
@@ -151,7 +154,7 @@ bool IOHIKeyboard::init(OSDictionary * properties)
   _deviceLock   = IOLockAlloc();
   _keyMap       = 0;
   _keyStateSize = 4*((maxKeyCodes()+(EVK_BITS_PER_UNIT-1))/EVK_BITS_PER_UNIT);
-  _keyState     = (UInt32 *) IOMalloc(_keyStateSize);
+  _keyState     = (UInt32 *) IOMallocData(_keyStateSize);
   _codeToRepeat = (unsigned)-1;
   
   _keyboardEventTarget        = 0;
@@ -226,8 +229,10 @@ void IOHIKeyboard::free()
         _keyMap = 0;
     }
 
-    if( _keyState )
-        IOFree( _keyState, _keyStateSize);
+    if( _keyState ) {
+        IOFreeData( _keyState, _keyStateSize);
+        _keyState = NULL;
+    }
 
     // RY: MENTAL NOTE Do this last
     if ( lock )
@@ -264,7 +269,7 @@ IOReturn IOHIKeyboard::setParamProperties( OSDictionary * dict )
     bool		updated = false;
     UInt64		nano;
     
-    require_action(dict, exit, err = kIOReturnBadArgument);
+    __Require_Action(dict, exit, err = kIOReturnBadArgument);
     if( dict->getObject(kIOHIDResetKeyboardKey))
 		resetKeyboard();
 
@@ -299,7 +304,7 @@ IOReturn IOHIKeyboard::setParamProperties( OSDictionary * dict )
     if( (data = OSDynamicCast( OSData, dict->getObject(kIOHIDKeyMappingKey))))
 	{
 	
-		map = (unsigned char *)IOMalloc( data->getLength() );
+		map = (unsigned char *)IOMallocData( data->getLength() );
 		bcopy( data->getBytesNoCopy(), map, data->getLength() );
 		oldMap = _keyMap;
 		_keyMap = IOHIKeyboardMapper::keyboardMapper(this, map, data->getLength(), true);
